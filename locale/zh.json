@@ -1,0 +1,50 @@
+{
+  "meta": {
+    "title": "JupyterLab 单元格",
+    "description": "直接读取、编辑、插入并运行右侧栏 JupyterLab 笔记本中的单元格，查看实时输出。Agent 操作的是你眼前的同一个文档和同一个内核，方便一起做交互式数据分析。",
+    "detail": "docs/DETAIL.md"
+  },
+  "tab": {
+    "title": "JupyterLab"
+  },
+  "guide": {
+    "title": "JupyterLab",
+    "description": "直接操作当前笔记本的单元格"
+  },
+  "panel": {
+    "title": "JupyterLab",
+    "noPage": "当前会话的侧边栏浏览器里还没有打开 JupyterLab 页面。",
+    "openHint": "粘贴 JupyterLab 地址，在侧边栏浏览器中打开。",
+    "open": "在侧边栏打开",
+    "urlPlaceholder": "http://主机:8888/lab/tree/笔记本.ipynb",
+    "notebook": "笔记本",
+    "kernel": "内核",
+    "status": "状态",
+    "cells": "单元格",
+    "mode": "模式",
+    "refresh": "刷新",
+    "reveal": "显示 JupyterLab",
+    "save": "保存笔记本",
+    "saved": "笔记本已保存。",
+    "attached": "已连接到本侧边栏的 JupyterLab 标签页。",
+    "detached": "未连接",
+    "loading": "正在读取笔记本…",
+    "empty": "笔记本还没有单元格。",
+    "idle": "空闲",
+    "busy": "忙碌",
+    "unknown": "未知",
+    "cellIndex": "#",
+    "cellType": "类型",
+    "cellSource": "源码",
+    "cellOutput": "输出",
+    "clickToReveal": "点击一行即可在 JupyterLab 中定位该单元格。",
+    "error": "读取笔记本失败：{message}",
+    "refreshHint": "会读取全部单元格，长笔记本可能需要一点时间。",
+    "dirty": "有未保存修改",
+    "clean": "已保存",
+    "noKernel": "无内核",
+    "openPage": "打开 JupyterLab",
+    "autoRefresh": "可见时自动刷新",
+    "noNotebook": "JupyterLab 已打开，但当前没有活动笔记本。请先打开或新建一个。"
+  }
+}

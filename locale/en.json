@@ -1,0 +1,50 @@
+{
+  "meta": {
+    "title": "JupyterLab cells",
+    "description": "Read, edit, insert, run, and inspect the cells of a JupyterLab notebook that is open in the right Sidebar. The agent works on the live document and the same kernel you see, so both of you can analyze data together.",
+    "detail": "docs/DETAIL.md"
+  },
+  "tab": {
+    "title": "JupyterLab"
+  },
+  "guide": {
+    "title": "JupyterLab",
+    "description": "Control the live notebook's cells"
+  },
+  "panel": {
+    "title": "JupyterLab",
+    "noPage": "No JupyterLab page is open in this conversation's sidebar browser.",
+    "openHint": "Paste the JupyterLab address and open it in the sidebar browser.",
+    "open": "Open in sidebar",
+    "urlPlaceholder": "http://host:8888/lab/tree/notebook.ipynb",
+    "notebook": "Notebook",
+    "kernel": "Kernel",
+    "status": "Status",
+    "cells": "Cells",
+    "mode": "Mode",
+    "refresh": "Refresh",
+    "reveal": "Show JupyterLab",
+    "save": "Save notebook",
+    "saved": "Notebook saved.",
+    "attached": "Attached to the JupyterLab tab in this sidebar.",
+    "detached": "Not attached",
+    "loading": "Reading the notebook…",
+    "empty": "The notebook has no cells yet.",
+    "idle": "Idle",
+    "busy": "Busy",
+    "unknown": "Unknown",
+    "cellIndex": "#",
+    "cellType": "Type",
+    "cellSource": "Source",
+    "cellOutput": "Output",
+    "clickToReveal": "Select a row to reveal that cell in JupyterLab.",
+    "error": "Could not read the notebook: {message}",
+    "refreshHint": "Reads every cell; long notebooks may take a moment.",
+    "dirty": "Unsaved changes",
+    "clean": "Saved",
+    "noKernel": "No kernel",
+    "openPage": "Open JupyterLab",
+    "autoRefresh": "Refresh while visible",
+    "noNotebook": "JupyterLab is open, but no notebook is active. Open or create a notebook there."
+  }
+}

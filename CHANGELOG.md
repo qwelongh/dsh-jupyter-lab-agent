@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.2.0
+
+- `run` waits up to 180 s by default and reports `status: running` when a cell is still executing.
+- New `wait` action blocks until the kernel is idle and returns the finished cell's outputs.
+- `run`, `insert`, `delete`, and editing the running cell are rejected with `[kernel-busy]` while the kernel is busy; reads, status, saving and editing other cells remain available.
+- `run` with several cells stops at the first still-running cell instead of queueing the rest.
+- `status` reports the busy kernel and the running cell indices.
+- `cells` returns output previews by default instead of every cell's full output records.
+- A prompt section tells agents to use the tool for notebook cells and to wait on long runs instead of poking the page.
+
+## 0.1.1
+
+- Long error outputs keep the end of the traceback, so the exception line is not lost.
+- Default `maxChars` is 20000 and can be raised to 100000.
+- Cell reads are scoped to the active notebook, so several open notebooks are not mixed.
+
+## 0.1.0
+
+- Initial release: `status`, `cells`, `read`, `outputs`, `edit`, `insert`, `delete`, `run`, `kernel`, `save`, `focus`, `open`, `diagnose`.
+- Sidebar `JupyterLab` panel with notebook, kernel, and cell list.

@@ -1,0 +1,8 @@
+# Bundle patch for dsh-jupyter-lab-agent.
+#
+# One Host row registers the `jupyter` model tool and the HTTP long-poll bridge
+# the Web page half uses. The JupyterLab panel and the in-page adapter are
+# declared through the package's `dsh.client` section.
+- insert:
+    - id: jupyter-lab-agent
+      name: 'dsh-jupyter-lab-agent'

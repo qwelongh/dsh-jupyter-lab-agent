@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="JupyterLab cells">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fffaf2"/>
+      <stop offset="1" stop-color="#f4e8d8"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f37726"/>
+      <stop offset="1" stop-color="#f7a34b"/>
+    </linearGradient>
+  </defs>
+  <rect x="40" y="30" width="176" height="196" rx="26" fill="url(#paper)" stroke="#d8c3a8" stroke-width="4"/>
+  <rect x="40" y="30" width="22" height="196" rx="11" fill="url(#accent)"/>
+  <g fill="none" stroke="#6b6259" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M92 92l-18 18 18 18"/>
+    <path d="M150 92l18 18-18 18"/>
+    <path d="M132 82l-16 58"/>
+  </g>
+  <rect x="84" y="160" width="88" height="12" rx="6" fill="#d9cbbd"/>
+  <rect x="84" y="184" width="56" height="12" rx="6" fill="#e6dbcf"/>
+  <circle cx="190" cy="196" r="22" fill="#2f7d4f"/>
+  <path d="M181 196l7 7 13-15" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

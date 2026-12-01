@@ -5,6 +5,14 @@
   "type": "module",
   "description": "Cell-level agent control for a JupyterLab notebook open in the right Sidebar: read, edit, insert, run, and inspect outputs in the live document and kernel.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qwelongh/dsh-jupyter-lab-agent.git"
+  },
+  "homepage": "https://github.com/qwelongh/dsh-jupyter-lab-agent#readme",
+  "bugs": {
+    "url": "https://github.com/qwelongh/dsh-jupyter-lab-agent/issues"
+  },
   "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
@@ -19,7 +27,9 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20",

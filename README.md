@@ -6,11 +6,22 @@ The `jupyter` tool reads and changes the live document and runs code in the same
 
 ## Install
 
+From GitHub:
+
+```sh
+git clone https://github.com/qwelongh/dsh-jupyter-lab-agent.git
+dsh plugin --profile <profile> add ./dsh-jupyter-lab-agent
+```
+
+Or clone it and install the local directory from **Settings > Plugins > Add plugin**.
+
+From a local checkout without git:
+
 ```sh
 dsh plugin --profile <profile> add D:\path\to\dsh-jupyter-lab-agent
 ```
 
-Or install the local directory from **Settings > Plugins > Add plugin**.
+The package is not published to npm; `private` stays set on purpose.
 
 ## Use
 

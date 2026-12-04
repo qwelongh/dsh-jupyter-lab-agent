@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Add editable preset workflow instructions (`PROMPT.md`). The default asks the agent to run test code in notebook cells instead of writing scratch scripts, to display plots inline instead of saving image files, and to wait on long-running cells.
+- A profile-level `jupyter-lab-agent-prompt.md` overrides the shipped prompt; edits apply on the next turn without restarting DSH. An empty override disables the workflow section.
+
 ## 0.2.0
 
 - `run` waits up to 180 s by default and reports `status: running` when a cell is still executing.

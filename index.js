@@ -10,12 +10,15 @@
  * input for commands that JupyterLab only accepts from a trusted event.
  */
 import { randomUUID } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** Plugin identity used by the bundle patch row. */
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.2.0'
+export const PLUGIN_VERSION = '0.3.0'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']
@@ -50,6 +53,73 @@ const CELL_ACTIONS = new Set(['read', 'outputs', 'edit', 'focus'])
 
 /** Actions that run code and therefore get the long budget. */
 const SLOW_ACTIONS = new Set(['run', 'wait'])
+
+/** The workflow instructions shipped beside the plugin. */
+const WORKFLOW_FILE = fileURLToPath(new URL('./PROMPT.md', import.meta.url))
+/** Optional per-profile override file name, placed in DSH_PROFILE_DIR. */
+const WORKFLOW_OVERRIDE_FILE = 'jupyter-lab-agent-prompt.md'
+/** Upper bound for the contributed workflow section. */
+const MAX_WORKFLOW_CHARS = 12_000
+
+/**
+ * Fallback used when neither the shipped nor the profile file exists.
+ * Keep the important rules in sync with PROMPT.md.
+ */
+const DEFAULT_WORKFLOW = `When the user is working with the JupyterLab notebook in the right sidebar, treat the notebook as the work surface:
+- Put test, inspection, and analysis code in notebook cells and run it with the jupyter tool. Do not create temporary .py scripts in the workspace for a quick test; write a file only when the user asks for a reusable module, a CLI, or a deliverable.
+- Prefer editing or inserting a cell over writing a script, and read the result from the cell outputs. Keep cells small and rerunnable.
+- For plots, display them inline in the notebook (return the figure, call plt.show(), or display(fig)). Do not save PNG/SVG/PDF files unless the user explicitly asks for an exported file; the notebook already shows the image.
+- A large-data cell can run for minutes. While the kernel is Busy, use jupyter wait and do not run, insert, delete, or edit the running cell.
+- Use jupyter, not sidebar_page, to operate notebook cells.`
+
+/** Last successfully read workflow file, cached by path and mtime. */
+let workflowCache = { path: '', mtimeMs: 0, text: '' }
+
+/**
+ * Read one workflow file with a small mtime cache.
+ * @param path - absolute file path.
+ * @returns the file text, or undefined when the file is absent or unreadable.
+ */
+function readWorkflowFile(path) {
+  try {
+    const stat = statSync(path)
+    if (!stat.isFile()) return undefined
+    if (workflowCache.path === path && workflowCache.mtimeMs === stat.mtimeMs) return workflowCache.text
+    const text = readFileSync(path, 'utf8')
+    workflowCache = { path, mtimeMs: stat.mtimeMs, text }
+    return text
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read the active workflow instructions.
+ *
+ * A profile-level `jupyter-lab-agent-prompt.md` wins over the shipped
+ * `PROMPT.md`. Both are plain Markdown and are read on each assembly, so edits
+ * apply on the next turn without a restart. An empty file disables the section.
+ * @returns prompt text, or an empty string when the user cleared it.
+ */
+export function readInstructions() {
+  const candidates = []
+  let profileDir = process.env.DSH_PROFILE_DIR
+  if ((typeof profileDir !== 'string' || profileDir === '') && typeof process.env.DSH_HOME === 'string' && typeof process.env.DSH_PROFILE === 'string') {
+    profileDir = join(process.env.DSH_HOME, 'profiles', process.env.DSH_PROFILE)
+  }
+  if (typeof profileDir === 'string' && profileDir !== '') candidates.push(join(profileDir, WORKFLOW_OVERRIDE_FILE))
+  candidates.push(WORKFLOW_FILE)
+  for (const path of candidates) {
+    const text = readWorkflowFile(path)
+    if (text === undefined) continue
+    const trimmed = text.trim()
+    if (trimmed === '') return ''
+    return trimmed.length > MAX_WORKFLOW_CHARS
+      ? `${trimmed.slice(0, MAX_WORKFLOW_CHARS)}\n… (workflow instructions truncated at ${MAX_WORKFLOW_CHARS} characters)`
+      : trimmed
+  }
+  return DEFAULT_WORKFLOW
+}
 
 /**
  * Write one JSON response unless the peer already went away.
@@ -921,5 +991,11 @@ export function apply(ctx) {
       order: 250,
       text: 'When a JupyterLab notebook is open in the right sidebar, use the jupyter tool for its cells instead of sidebar_page. Large-data cells can run for minutes: jupyter run waits for the result, and if it reports status "running", call jupyter action "wait" (optionally with the cell index) until the kernel is idle before running, inserting, deleting or editing. While the kernel is Busy those actions are rejected, which is intentional; do not retry them or poke the page.',
     }), 'jupyter-lab-agent: prompt section')
+    scope.effect(() => scope.systemPrompt.section({
+      name: 'jupyter-lab-agent:workflow',
+      order: 251,
+      interpolate: false,
+      text: () => readInstructions(),
+    }), 'jupyter-lab-agent: workflow prompt')
   })
 }

@@ -31,6 +31,14 @@ Use it beside JupyterLab in the other Sidebar pane: split the Sidebar, keep Jupy
 
 The page half locates the native Sidebar browser guest that shows JupyterLab, reads the live DOM (`.jp-Cell`, CodeMirror `.cm-content`, `.jp-OutputArea`), and edits source through the CodeMirror contenteditable. JupyterLab accepts run, insert, delete, save and kernel commands only from trusted input, so the plugin sends native guest input at the target cell and toolbar. Outputs are read back from the rendered output area.
 
+## Preset workflow instructions
+
+The plugin adds a system-prompt section with a default notebook workflow: run test code in cells rather than writing scratch scripts, read results from cell outputs, show plots inline rather than saving image files, and wait on long-running cells.
+
+- [`PROMPT.md`](../PROMPT.md) is the shipped text. It is read on every prompt assembly, so edits apply on the next turn without a restart.
+- `jupyter-lab-agent-prompt.md` in the profile directory (`DSH_PROFILE_DIR`) overrides it. An empty override disables the section.
+- The waiting/tool-choice paragraph is built in and is not affected by these files.
+
 ## Limits
 
 - Desktop only. Page control needs the native Electron webview the Desktop Sidebar browser provides; the Web profile can only manage tabs.

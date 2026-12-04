@@ -35,6 +35,14 @@ The package is not published to npm; `private` stays set on purpose.
 
 See [docs/DETAIL.md](docs/DETAIL.md) for behavior, safety, and limits.
 
+## Preset workflow instructions
+
+The plugin contributes a system-prompt section that asks the agent to use notebook cells for tests, keep plots inline instead of saving image files, and wait on long-running cells. The shipped text is [`PROMPT.md`](PROMPT.md); edit it to change the default and the next turn picks the change up without restarting DSH.
+
+For a personal prompt outside the installed package, create `jupyter-lab-agent-prompt.md` in the DSH profile directory (`DSH_PROFILE_DIR`, normally `~/.dsh/profiles/<profile>/`). It wins over `PROMPT.md`. Leave it empty to disable the workflow section.
+
+The waiting/tool-choice section is built in and is not affected by these files.
+
 ## Limits
 
 Desktop only (native Sidebar browser), JupyterLab 4.x, one active notebook. Native run/edit/save need the Sidebar visible; the plugin reveals the JupyterLab tab for those actions.

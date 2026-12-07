@@ -395,6 +395,19 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Tell the page that the next input is the agent's, not the user's.
+     * @param webview - guest.
+     * @param active - whether agent input is starting or ending.
+     */
+    async function markAgentInput(webview, active) {
+      try {
+        await guest(webview, { op: 'agentInput', active }, 5_000)
+      } catch {
+        /* the tracker is best effort; never block input on it */
+      }
+    }
+
+    /**
      * Dispatch one trusted native mouse click.
      * @param webview - guest.
      * @param point - guest CSS coordinates `{x, y}`.
@@ -403,6 +416,7 @@ window.__ModuleLoader__.load({
       const factor = zoomOf(webview)
       const x = Math.round(point.x * factor)
       const y = Math.round(point.y * factor)
+      await markAgentInput(webview, true)
       try {
         webview.focus()
         webview.sendInputEvent({ type: 'mouseMove', x, y })
@@ -410,6 +424,8 @@ window.__ModuleLoader__.load({
         webview.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 })
       } catch (error) {
         throw new Error(`[native-input-failed] ${messageOf(error)}`)
+      } finally {
+        await markAgentInput(webview, false)
       }
       await sleep(NATIVE_SETTLE_MS)
     }
@@ -423,6 +439,7 @@ window.__ModuleLoader__.load({
      */
     async function nativeKey(webview, keyCode, modifiers = [], printable = false) {
       const base = { type: 'keyDown', keyCode, ...(modifiers.length > 0 ? { modifiers } : {}) }
+      await markAgentInput(webview, true)
       try {
         webview.focus()
         webview.sendInputEvent(base)
@@ -431,6 +448,8 @@ window.__ModuleLoader__.load({
         webview.sendInputEvent({ type: 'keyUp', keyCode, ...(modifiers.length > 0 ? { modifiers } : {}) })
       } catch (error) {
         throw new Error(`[native-input-failed] ${messageOf(error)}`)
+      } finally {
+        await markAgentInput(webview, false)
       }
       await sleep(NATIVE_SETTLE_MS)
     }
@@ -801,6 +820,21 @@ window.__ModuleLoader__.load({
         }
         return { cells: [...byIndex.values()].sort((left, right) => left.index - right.index), truncated }
       }
+      function activityState() {
+        if (typeof window.__jupyterLabAgentActivity !== 'object' || window.__jupyterLabAgentActivity === null) {
+          const state = { at: 0, agent: false, ignoreUntil: 0 }
+          window.__jupyterLabAgentActivity = state
+          const mark = () => {
+            const current = window.__jupyterLabAgentActivity
+            if (current.agent === true || Date.now() < current.ignoreUntil) return
+            current.at = Date.now()
+          }
+          for (const type of ['pointerdown', 'keydown', 'beforeinput', 'paste', 'wheel', 'touchstart']) {
+            document.addEventListener(type, mark, true)
+          }
+        }
+        return window.__jupyterLabAgentActivity
+      }
       function busyState() {
         const kernel = kernelInfo()
         const runningCells = cellEls()
@@ -817,6 +851,7 @@ window.__ModuleLoader__.load({
         const cells = cellEls()
         const maxIndex = cells.reduce((max, el) => Math.max(max, Number(el.getAttribute('data-windowed-list-index')) || 0), -1)
         const state = busyState()
+        const activity = activityState()
         const active = document.activeElement
         const activeEditable = active !== null && typeof active.closest === 'function' && active.closest('.cm-content') !== null
         return {
@@ -826,6 +861,7 @@ window.__ModuleLoader__.load({
           busy: state.busy,
           runningCells: state.runningCells,
           activeEditable,
+          lastActivityAt: activity.at,
           mode: mode(),
           notebook: nb === null
             ? undefined
@@ -885,6 +921,16 @@ window.__ModuleLoader__.load({
       }
       async function runOp() {
         if (OP === 'info') return { ok: true, value: info() }
+        if (OP === 'agentInput') {
+          const state = activityState()
+          if (arg.active === true) {
+            state.agent = true
+          } else {
+            state.agent = false
+            state.ignoreUntil = Date.now() + 400
+          }
+          return { ok: true, value: { agent: state.agent, at: state.at } }
+        }
         if (OP === 'diagnose') {
           return {
             ok: true,
@@ -1186,8 +1232,9 @@ window.__ModuleLoader__.load({
      */
     async function guardUserEditing(webview) {
       const state = await guest(webview, { op: 'info' }, 12_000)
-      if (state.activeEditable === true) {
-        throw new Error('[user-editing] The user is editing a notebook cell. Do not steal focus or run/insert/delete/save while they type; wait until they finish, or ask them to click outside the editor, then retry.')
+      const last = typeof state.lastActivityAt === 'number' ? state.lastActivityAt : 0
+      if (last > 0 && Date.now() - last < 1500) {
+        throw new Error('[user-editing] The user interacted with the notebook within the last 1.5 seconds (typing, clicking or scrolling). Wait a moment and retry; do not steal focus while they are working.')
       }
     }
 

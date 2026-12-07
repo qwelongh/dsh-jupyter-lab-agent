@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.3.2'
+export const PLUGIN_VERSION = '0.3.3'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']
@@ -583,7 +583,7 @@ const DESCRIPTION = [
   'Cell indices are zero-based in notebook order. edit and insert change the document the user is looking at, so their changes appear immediately; run executes in the notebook kernel and returns the captured outputs. Read status first when unsure whether a JupyterLab page is attached.',
   'A large-data cell may run for minutes. run waits up to its timeoutMs (default 180000) and every result reports the kernel status. When a run returns status "running", the kernel is still busy: call action "wait" (optionally with index) until it reports idle, then read the outputs. Do not run, insert, or delete while the kernel is Busy; those actions are rejected with [kernel-busy].',
   'Long outputs are capped per output by maxChars; an error output keeps the end of its traceback, so the exception line is not lost.',
-  'Reads do not scroll the notebook: cells reads the saved notebook file (marked stale when there are unsaved changes), read uses the visible cell or the saved file. Actions that change cells or run code bring the target into view and are rejected with [user-editing] while the user is typing in a cell editor; wait for them or ask them to click outside.',
+  'Reads do not scroll the notebook: cells reads the saved notebook file (marked stale when there are unsaved changes), read uses the visible cell or the saved file. Actions that change cells or run code bring the target into view and are rejected with [user-editing] while the user typed, clicked or scrolled within the last 1.5 seconds; wait and retry.',
 ].join(' ')
 
 // ---------------------------------------------------------------------------

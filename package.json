@@ -1,6 +1,6 @@
 {
   "name": "dsh-jupyter-lab-agent",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "description": "Cell-level agent control for a JupyterLab notebook open in the right Sidebar: read, edit, insert, run, and inspect outputs in the live document and kernel.",

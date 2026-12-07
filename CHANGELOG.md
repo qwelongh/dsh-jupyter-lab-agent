@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- The `[user-editing]` guard now reacts to real input (keyboard, pointer, wheel, paste) within the last 1.5 seconds instead of a cell editor merely holding focus. Leaving the cursor in a cell no longer blocks the agent; agent-driven input is marked and does not count as user activity.
+
 ## 0.3.2
 
 - The saved-notebook reader accepts nbformat text arrays for `text/plain`, `text/html`, `text/latex`, `application/json` and base64 image data, so outputs produced by other notebook tools still map correctly.

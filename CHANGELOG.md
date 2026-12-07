@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- Live-first reads again: `cells`/`read` use the live rendered notebook when it has unsaved changes and only fall back to the saved file when the notebook is clean (or when `sourceMode` asks for it). A large notebook no longer hangs: the live path stops at a 45-second budget and reports `truncated`.
+- New `append` action, and `insert` without `index` appends at the end. The tool guidance and preset prompt tell the agent to put new analysis at the end instead of inserting at the user's active/inspected cell.
+- `status`/`cells` report the active cell and the last cell, and mark the last cell in the list.
+- The `[user-editing]` hard block is gone: actions that steal focus wait up to 2.5 seconds for the user to pause, then proceed. Agent-driven input is marked and does not count as user activity.
+- `cells`/`read`/`outputs` accept `sourceMode: auto | live | saved`.
+
 ## 0.3.3
 
 - The `[user-editing]` guard now reacts to real input (keyboard, pointer, wheel, paste) within the last 1.5 seconds instead of a cell editor merely holding focus. Leaving the cursor in a cell no longer blocks the agent; agent-driven input is marked and does not count as user activity.

@@ -31,9 +31,11 @@ The package is not published to npm; `private` stays set on purpose.
 
 ## Tool
 
-`jupyter` with actions `status`, `cells`, `read`, `outputs`, `edit`, `insert`, `delete`, `run`, `wait`, `kernel`, `save`, `focus`, `open`, `diagnose`. Indices are zero-based. `run` waits for long cells (default 180 s); if it returns `running`, call `wait` until the kernel is idle. The tool refuses `run`/`insert`/`delete` while the kernel is busy instead of queueing work.
+`jupyter` with actions `status`, `cells`, `read`, `outputs`, `edit`, `insert`, `append`, `delete`, `run`, `wait`, `kernel`, `save`, `focus`, `open`, `diagnose`. Indices are zero-based. `run` waits for long cells (default 180 s); if it returns `running`, call `wait` until the kernel is idle. The tool refuses `run`/`insert`/`delete` while the kernel is busy instead of queueing work.
 
-Reads do not move the notebook view: `cells` reads the saved `.ipynb` through the Jupyter contents API (marked `stale` when there are unsaved changes), and `read` uses the visible cell or the saved file. If you typed, clicked or scrolled in the notebook within the last 1.5 seconds, `run`/`edit`/`insert`/`delete`/`save`/`focus` return `[user-editing]` instead of stealing focus; the guard clears shortly after you stop.
+For new analysis, use `append` (or `insert` without `index`) so the cell goes at the end; `status` reports the active and last cell. Reads are auto by default: the saved file when the notebook is clean (fast, no scrolling) and live rendered cells when it has unsaved changes (accurate, may briefly scroll). Pass `sourceMode: "saved"` or `"live"` to force one.
+
+Reads do not move the notebook view when the saved file is used. Focus-stealing actions wait up to 2.5 seconds for you to pause, then proceed; they no longer fail with `[user-editing]`.
 
 See [docs/DETAIL.md](docs/DETAIL.md) for behavior, safety, and limits.
 

@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.3.3'
+export const PLUGIN_VERSION = '0.4.0'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']
@@ -46,7 +46,7 @@ const CLIENT_STALE_MS = 120_000
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 
 /** Actions of the `jupyter` tool. */
-const ACTIONS = ['status', 'cells', 'read', 'outputs', 'edit', 'insert', 'delete', 'run', 'wait', 'kernel', 'save', 'focus', 'open', 'diagnose']
+const ACTIONS = ['status', 'cells', 'read', 'outputs', 'edit', 'insert', 'append', 'delete', 'run', 'wait', 'kernel', 'save', 'focus', 'open', 'diagnose']
 
 /** Actions that address exactly one cell by index (delete accepts a list too). */
 const CELL_ACTIONS = new Set(['read', 'outputs', 'edit', 'focus'])
@@ -492,11 +492,11 @@ const PARAMETERS = {
     action: {
       type: 'string',
       enum: ACTIONS,
-      description: 'status | cells | read | outputs | edit | insert | delete | run | wait | kernel | save | focus | open | diagnose.',
+      description: 'status | cells | read | outputs | edit | insert | append | delete | run | wait | kernel | save | focus | open | diagnose.',
     },
     index: {
       type: 'number',
-      description: 'Zero-based cell index. Required by read, outputs, edit, delete and focus. For insert it is the position the new cell takes (0 = top, cell count = append).',
+      description: 'insert only: optional position. Omit to append at the end. Prefer append (or insert without index) for new analysis; the active cell is where the user is working, so do not insert there unless the user asks.',
     },
     indices: {
       type: 'array',
@@ -535,6 +535,11 @@ const PARAMETERS = {
     maxChars: {
       type: 'number',
       description: 'Per-source and per-output character cap (default 20000, at most 100000). Error output keeps the end of the traceback, where the exception line is.',
+    },
+    sourceMode: {
+      type: 'string',
+      enum: ['auto', 'live', 'saved'],
+      description: 'cells/read/outputs only: auto (default; saved file when the notebook is clean, live DOM when it has unsaved changes), live (read the rendered cells; may scroll), or saved (read the last saved .ipynb without scrolling; marked stale if the notebook is dirty).',
     },
     timeoutMs: {
       type: 'number',
@@ -579,11 +584,12 @@ const OUTPUT = {
 /** Tool description shown to the model. */
 const DESCRIPTION = [
   'Read and change the JupyterLab notebook that is open in the DSH right Sidebar, in the live document and its running kernel. Use this tool, not generic page tools, to operate notebook cells.',
-  'Actions: status (attach state), cells (list every cell with a source preview and output summary), read (one cell source and outputs), outputs (one cell outputs), edit (replace a cell source), insert (create a cell at a position), delete, run (execute cells and wait for results), wait (block until the kernel is idle and return the finished cell), kernel (status/interrupt/restart), save, focus (reveal and select a cell), open (open a JupyterLab URL in the sidebar), diagnose.',
-  'Cell indices are zero-based in notebook order. edit and insert change the document the user is looking at, so their changes appear immediately; run executes in the notebook kernel and returns the captured outputs. Read status first when unsure whether a JupyterLab page is attached.',
+  'Actions: status (attach state), cells (list every cell with a source preview and output summary), read (one cell source and outputs), outputs (one cell outputs), edit (replace a cell source), insert (create a cell at a position), append (add a cell at the end), delete, run (execute cells and wait for results), wait (block until the kernel is idle and return the finished cell), kernel (status/interrupt/restart), save, focus (reveal and select a cell), open (open a JupyterLab URL in the sidebar), diagnose.',
+  'Cell indices are zero-based in notebook order. For new analysis, use append (or insert without index) so the new cell goes at the end; do not insert at the active cell where the user is inspecting or editing unless the user asks. status reports the active cell and the last cell.',
+  'edit and insert change the document the user is looking at, so their changes appear immediately; run executes in the notebook kernel and returns the captured outputs. Read status first when unsure whether a JupyterLab page is attached.',
   'A large-data cell may run for minutes. run waits up to its timeoutMs (default 180000) and every result reports the kernel status. When a run returns status "running", the kernel is still busy: call action "wait" (optionally with index) until it reports idle, then read the outputs. Do not run, insert, or delete while the kernel is Busy; those actions are rejected with [kernel-busy].',
   'Long outputs are capped per output by maxChars; an error output keeps the end of its traceback, so the exception line is not lost.',
-  'Reads do not scroll the notebook: cells reads the saved notebook file (marked stale when there are unsaved changes), read uses the visible cell or the saved file. Actions that change cells or run code bring the target into view and are rejected with [user-editing] while the user typed, clicked or scrolled within the last 1.5 seconds; wait and retry.',
+  'Reads use auto mode by default: the saved notebook file when the notebook is clean (fast, no scrolling), and the live rendered cells when it has unsaved changes (accurate, may briefly scroll). Pass sourceMode "saved" or "live" to force one. Actions that run code or change cells wait up to 2.5 seconds for the user to pause instead of failing.',
 ].join(' ')
 
 // ---------------------------------------------------------------------------
@@ -750,7 +756,10 @@ function renderJupyter(args, value) {
       ? `JupyterLab attached${notebook?.name ? `: ${notebook.name}` : ''}${notebook?.path ? ` (${notebook.path})` : ''}.`
       : 'No JupyterLab notebook is attached in this conversation\'s right sidebar.')
     if (notebook) {
-      lines.push(`Cells: ${notebook.cellCount ?? 'unknown'}${notebook.dirty === true ? ' (unsaved changes)' : ''}; mode: ${notebook.mode ?? 'unknown'}.`)
+      const extra = []
+      if (typeof notebook.activeCellIndex === 'number') extra.push(`active cell ${notebook.activeCellIndex}`)
+      if (typeof notebook.lastCellIndex === 'number') extra.push(`last cell ${notebook.lastCellIndex}`)
+      lines.push(`Cells: ${notebook.cellCount ?? 'unknown'}${notebook.dirty === true ? ' (unsaved changes)' : ''}${extra.length > 0 ? `; ${extra.join(', ')}` : ''}; mode: ${notebook.mode ?? 'unknown'}.`)
     }
     if (kernel) {
       lines.push(`Kernel: ${kernel.name ?? 'unknown'} (${kernel.status ?? 'unknown'}).`)
@@ -766,7 +775,7 @@ function renderJupyter(args, value) {
       const source = preview(cell.source, 120)
       const count = cell.executionCount === null || cell.executionCount === undefined ? '' : ` exec=${cell.executionCount}`
       const output = typeof cell.outputPreview === 'string' && cell.outputPreview !== '' ? ` | out: ${preview(cell.outputPreview, 80)}` : ''
-      lines.push(`[${cell.index}] ${cell.cellType}${count}${cell.active === true ? ' active' : ''}: ${source === '' ? '(empty)' : source}${output}`)
+      lines.push(`[${cell.index}] ${cell.cellType}${count}${cell.active === true ? ' active' : ''}${cell.index === notebook?.lastCellIndex ? ' last' : ''}: ${source === '' ? '(empty)' : source}${output}`)
     }
     if (result.stale === true) {
       const live = typeof result.liveCellCount === 'number' ? ` (saved ${cells.length}, live ${result.liveCellCount})` : ''
@@ -805,7 +814,7 @@ function renderJupyter(args, value) {
       lines.push('Outputs:', ...renderOutputs(result.cell.outputs, outputLimit))
     }
     if (result.status !== 'idle') lines.push('Still busy: call "wait" again, or stop the execution with kernel interrupt.')
-  } else if (result.action === 'edit' || result.action === 'insert' || result.action === 'delete' || result.action === 'focus' || result.action === 'save') {
+  } else if (result.action === 'edit' || result.action === 'insert' || result.action === 'append' || result.action === 'delete' || result.action === 'focus' || result.action === 'save') {
     lines.push(typeof result.message === 'string' && result.message !== '' ? result.message : `${result.action} completed.`)
     if (result.cell) {
       lines.push(`[${result.cell.index}] ${result.cell.cellType}${result.cell.executionCount === null || result.cell.executionCount === undefined ? '' : ` exec=${result.cell.executionCount}`}: ${preview(result.cell.source, 160)}`)
@@ -903,9 +912,10 @@ function registerTool(ctx, bridge) {
         if (rawArgs.includeImages === true) command.includeImages = true
         if (rawArgs.run === true) command.timeoutMs = boundedNumber(rawArgs.timeoutMs, 'timeoutMs', 1000, 280_000, 180_000)
       }
-      if (action === 'insert') {
-        if (rawArgs.index === undefined) throw new Error('insert requires "index" (the position the new cell takes)')
-        command.index = requireIndex(rawArgs.index, 'index')
+      if (action === 'insert' || action === 'append') {
+        const appendMode = action === 'append' || rawArgs.index === undefined
+        if (appendMode) command.append = true
+        else command.index = requireIndex(rawArgs.index, 'index')
         if (rawArgs.source !== undefined) {
           if (typeof rawArgs.source !== 'string') throw new Error('insert "source" must be a string')
           command.source = rawArgs.source
@@ -972,10 +982,14 @@ function registerTool(ctx, bridge) {
       if (rawArgs.maxChars !== undefined) command.maxChars = boundedNumber(rawArgs.maxChars, 'maxChars', 200, 100_000, 20_000)
       if (action === 'cells') command.includeOutputs = rawArgs.includeOutputs === true
       if ((action === 'read' || action === 'outputs' || action === 'run' || action === 'wait') && rawArgs.includeImages === true) command.includeImages = true
+      if ((action === 'cells' || action === 'read' || action === 'outputs') && rawArgs.sourceMode !== undefined) {
+        if (!['auto', 'live', 'saved'].includes(rawArgs.sourceMode)) throw new Error('"sourceMode" must be auto, live or saved')
+        command.sourceMode = rawArgs.sourceMode
+      }
 
-      const resultTimeout = action === 'run' || action === 'wait' || ((action === 'edit' || action === 'insert') && command.run === true)
+      const resultTimeout = action === 'run' || action === 'wait' || ((action === 'edit' || action === 'insert' || action === 'append') && command.run === true)
         ? RUN_TIMEOUT_MS
-        : action === 'cells' || action === 'read' || action === 'insert' || action === 'edit'
+        : action === 'cells' || action === 'read' || action === 'insert' || action === 'append' || action === 'edit'
           ? READ_TIMEOUT_MS
           : RESULT_TIMEOUT_MS
       const result = await bridge.dispatch(command, exec.signal, resultTimeout)
@@ -998,7 +1012,7 @@ export function apply(ctx) {
     scope.effect(() => scope.systemPrompt.section({
       name: 'jupyter-lab-agent:waiting',
       order: 250,
-      text: 'When a JupyterLab notebook is open in the right sidebar, use the jupyter tool for its cells instead of sidebar_page. Large-data cells can run for minutes: jupyter run waits for the result, and if it reports status "running", call jupyter action "wait" (optionally with the cell index) until the kernel is idle before running, inserting, deleting or editing. While the kernel is Busy those actions are rejected, which is intentional; do not retry them or poke the page.',
+      text: 'When a JupyterLab notebook is open in the right sidebar, use the jupyter tool for its cells instead of sidebar_page. For new analysis, append a cell at the end (jupyter action "append", or insert without index); do not insert at the active cell where the user is inspecting or editing unless they ask. status reports the active and last cell. Large-data cells can run for minutes: jupyter run waits for the result, and if it reports status "running", call jupyter action "wait" (optionally with the cell index) until the kernel is idle before running, inserting, deleting or editing. While the kernel is Busy those actions are rejected, which is intentional; do not retry them or poke the page.',
     }), 'jupyter-lab-agent: prompt section')
     scope.effect(() => scope.systemPrompt.section({
       name: 'jupyter-lab-agent:workflow',

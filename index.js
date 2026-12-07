@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.3.1'
+export const PLUGIN_VERSION = '0.3.2'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']

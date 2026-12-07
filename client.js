@@ -632,6 +632,9 @@ window.__ModuleLoader__.load({
       function stripTags(html) {
         return String(html).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
       }
+      function asText(value) {
+        return Array.isArray(value) ? value.join('') : String(value ?? '')
+      }
       function savedOutput(output, includeImages, maxChars) {
         const type = output?.output_type
         if (type === 'stream') {
@@ -649,18 +652,18 @@ window.__ModuleLoader__.load({
           return { mime: 'application/vnd.jupyter.stderr', error: true, text: truncateOutput(text, maxChars, true) }
         }
         const data = output?.data !== null && typeof output.data === 'object' ? output.data : {}
-        if (typeof data['image/png'] === 'string' && includeImages === true) {
-          return { mime: 'image/png', image: data['image/png'], mediaType: 'image/png' }
+        if (data['image/png'] !== undefined && includeImages === true) {
+          return { mime: 'image/png', image: asText(data['image/png']), mediaType: 'image/png' }
         }
-        if (typeof data['text/html'] === 'string') {
-          const html = data['text/html']
-          const plain = typeof data['text/plain'] === 'string' ? data['text/plain'] : stripTags(html)
+        if (data['text/html'] !== undefined) {
+          const html = asText(data['text/html'])
+          const plain = data['text/plain'] !== undefined ? asText(data['text/plain']) : stripTags(html)
           return { mime: 'text/html', text: truncateOutput(plain, maxChars, false), html: html.slice(0, 4000) }
         }
-        if (typeof data['text/plain'] === 'string') return { mime: 'text/plain', text: truncateOutput(data['text/plain'], maxChars, false) }
-        if (typeof data['text/latex'] === 'string') return { mime: 'text/latex', text: truncateOutput(data['text/latex'], maxChars, false) }
-        if (typeof data['application/json'] === 'string') return { mime: 'application/json', text: truncateOutput(data['application/json'], maxChars, false) }
-        if (typeof data['image/png'] === 'string') return { mime: 'image/png', text: '[image/png]' }
+        if (data['text/plain'] !== undefined) return { mime: 'text/plain', text: truncateOutput(asText(data['text/plain']), maxChars, false) }
+        if (data['text/latex'] !== undefined) return { mime: 'text/latex', text: truncateOutput(asText(data['text/latex']), maxChars, false) }
+        if (data['application/json'] !== undefined) return { mime: 'application/json', text: truncateOutput(asText(data['application/json']), maxChars, false) }
+        if (data['image/png'] !== undefined) return { mime: 'image/png', text: '[image/png]' }
         return { mime: 'text/plain', text: '[unsupported output]' }
       }
       function savedPreview(outputs) {
@@ -683,11 +686,11 @@ window.__ModuleLoader__.load({
         }
         if (last?.output_type === 'error') return `${last.ename ?? 'Error'}: ${last.evalue ?? ''}`.slice(0, 160)
         const data = last?.data !== null && typeof last?.data === 'object' ? last.data : {}
-        const text = typeof data['text/plain'] === 'string'
-          ? data['text/plain']
-          : typeof data['text/html'] === 'string'
-            ? stripTags(data['text/html'])
-            : typeof data['image/png'] === 'string' ? '[image/png]' : ''
+        const text = data['text/plain'] !== undefined
+          ? asText(data['text/plain'])
+          : data['text/html'] !== undefined
+            ? stripTags(asText(data['text/html']))
+            : data['image/png'] !== undefined ? '[image/png]' : ''
         return text.replace(/\s+/g, ' ').slice(0, 120)
       }
       function savedCellPayload(cell, index, includeOutputs, includeImages, maxChars) {

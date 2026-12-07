@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- The saved-notebook reader accepts nbformat text arrays for `text/plain`, `text/html`, `text/latex`, `application/json` and base64 image data, so outputs produced by other notebook tools still map correctly.
+
 ## 0.3.1
 
 - `cells` reads the saved notebook through the Jupyter contents API, so it no longer scrolls the page, no longer hangs on large notebooks, and returns every cell. Unsaved changes mark the result `stale`; the DOM path remains a bounded fallback.

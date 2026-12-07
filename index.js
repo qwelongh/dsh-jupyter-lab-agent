@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.3.0'
+export const PLUGIN_VERSION = '0.3.1'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']
@@ -583,6 +583,7 @@ const DESCRIPTION = [
   'Cell indices are zero-based in notebook order. edit and insert change the document the user is looking at, so their changes appear immediately; run executes in the notebook kernel and returns the captured outputs. Read status first when unsure whether a JupyterLab page is attached.',
   'A large-data cell may run for minutes. run waits up to its timeoutMs (default 180000) and every result reports the kernel status. When a run returns status "running", the kernel is still busy: call action "wait" (optionally with index) until it reports idle, then read the outputs. Do not run, insert, or delete while the kernel is Busy; those actions are rejected with [kernel-busy].',
   'Long outputs are capped per output by maxChars; an error output keeps the end of its traceback, so the exception line is not lost.',
+  'Reads do not scroll the notebook: cells reads the saved notebook file (marked stale when there are unsaved changes), read uses the visible cell or the saved file. Actions that change cells or run code bring the target into view and are rejected with [user-editing] while the user is typing in a cell editor; wait for them or ask them to click outside.',
 ].join(' ')
 
 // ---------------------------------------------------------------------------
@@ -767,6 +768,12 @@ function renderJupyter(args, value) {
       const output = typeof cell.outputPreview === 'string' && cell.outputPreview !== '' ? ` | out: ${preview(cell.outputPreview, 80)}` : ''
       lines.push(`[${cell.index}] ${cell.cellType}${count}${cell.active === true ? ' active' : ''}: ${source === '' ? '(empty)' : source}${output}`)
     }
+    if (result.stale === true) {
+      const live = typeof result.liveCellCount === 'number' ? ` (saved ${cells.length}, live ${result.liveCellCount})` : ''
+      lines.push(`The notebook has unsaved changes; this list is the last saved content${live}. Use read on a visible cell for live text.`)
+    }
+    if (result.truncated === true) lines.push('Only part of the notebook was read before the budget; read specific cells or save the notebook and retry.')
+    if (result.source === 'live' && typeof result.fallbackError === 'string' && result.fallbackError !== '') lines.push(`The saved notebook could not be read (${result.fallbackError}); this list came from the rendered view.`)
   } else if (result.action === 'read' || result.action === 'outputs') {
     const cell = result.cell
     if (cell) {
@@ -774,6 +781,8 @@ function renderJupyter(args, value) {
       if (result.action === 'read') lines.push('Source:', typeof cell.source === 'string' && cell.source !== '' ? cell.source : '(empty)')
       lines.push('Outputs:', ...renderOutputs(cell.outputs, outputLimit))
     }
+    if (result.stale === true) lines.push('The cell is offscreen and the notebook has unsaved changes; this text is the last saved content.')
+    else if (result.source === 'saved') lines.push('The cell is offscreen; this text comes from the saved notebook file.')
   } else if (result.action === 'run') {
     const results = Array.isArray(result.results) ? result.results : []
     lines.push(`Executed ${results.length} cell(s) in ${notebook?.name ?? 'the notebook'}.`)

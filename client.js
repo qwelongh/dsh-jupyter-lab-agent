@@ -592,7 +592,121 @@ window.__ModuleLoader__.load({
         return raw.replace(/\s+/g, ' ').trim().slice(0, 120)
       }
       function outerEl() {
-        return q('.jp-WindowedPanel-outer')
+        const nb = notebook()
+        return nb?.querySelector('.jp-WindowedPanel-outer') ?? q('.jp-WindowedPanel-outer')
+      }
+      function baseUrl() {
+        const fromBody = typeof document.body?.dataset?.baseUrl === 'string' ? document.body.dataset.baseUrl : ''
+        if (fromBody !== '') return fromBody.endsWith('/') ? fromBody : `${fromBody}/`
+        const at = location.pathname.indexOf('/lab')
+        return at >= 0 ? `${location.pathname.slice(0, at)}/` : '/'
+      }
+      async function savedNotebook() {
+        const path = currentTab().path
+        if (typeof path !== 'string' || path === '') return { ok: false, error: 'the active notebook has no file path yet' }
+        const url = `${baseUrl()}api/contents/${path.split('/').map(encodeURIComponent).join('/')}?content=1&type=notebook`
+        const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+        const timer = controller === undefined ? undefined : setTimeout(() => controller.abort(), 8000)
+        try {
+          const response = await fetch(url, {
+            credentials: 'include',
+            cache: 'no-store',
+            ...(controller === undefined ? {} : { signal: controller.signal }),
+          })
+          if (!response.ok) return { ok: false, error: `HTTP ${response.status} for the notebook contents` }
+          const payload = await response.json()
+          const content = payload?.content
+          if (content === null || typeof content !== 'object' || !Array.isArray(content.cells)) {
+            return { ok: false, error: 'the contents API returned no notebook cells' }
+          }
+          return { ok: true, path, content }
+        } catch (error) {
+          return { ok: false, error: `could not read the saved notebook: ${String(error?.message ?? error)}` }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      }
+      function stripAnsi(text) {
+        return String(text).replace(/\u001b\[[0-9;]*m/g, '')
+      }
+      function stripTags(html) {
+        return String(html).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+      }
+      function savedOutput(output, includeImages, maxChars) {
+        const type = output?.output_type
+        if (type === 'stream') {
+          const text = Array.isArray(output.text) ? output.text.join('') : String(output.text ?? '')
+          const isError = output.name === 'stderr'
+          return {
+            mime: isError ? 'application/vnd.jupyter.stderr' : 'application/vnd.jupyter.stdout',
+            ...(isError ? { error: true } : {}),
+            text: truncateOutput(text, maxChars, isError),
+          }
+        }
+        if (type === 'error') {
+          const traceback = Array.isArray(output.traceback) ? output.traceback.map(stripAnsi).join('\n') : String(output.traceback ?? '')
+          const text = `${traceback}\n${output.ename ?? 'Error'}: ${output.evalue ?? ''}`
+          return { mime: 'application/vnd.jupyter.stderr', error: true, text: truncateOutput(text, maxChars, true) }
+        }
+        const data = output?.data !== null && typeof output.data === 'object' ? output.data : {}
+        if (typeof data['image/png'] === 'string' && includeImages === true) {
+          return { mime: 'image/png', image: data['image/png'], mediaType: 'image/png' }
+        }
+        if (typeof data['text/html'] === 'string') {
+          const html = data['text/html']
+          const plain = typeof data['text/plain'] === 'string' ? data['text/plain'] : stripTags(html)
+          return { mime: 'text/html', text: truncateOutput(plain, maxChars, false), html: html.slice(0, 4000) }
+        }
+        if (typeof data['text/plain'] === 'string') return { mime: 'text/plain', text: truncateOutput(data['text/plain'], maxChars, false) }
+        if (typeof data['text/latex'] === 'string') return { mime: 'text/latex', text: truncateOutput(data['text/latex'], maxChars, false) }
+        if (typeof data['application/json'] === 'string') return { mime: 'application/json', text: truncateOutput(data['application/json'], maxChars, false) }
+        if (typeof data['image/png'] === 'string') return { mime: 'image/png', text: '[image/png]' }
+        return { mime: 'text/plain', text: '[unsupported output]' }
+      }
+      function savedPreview(outputs) {
+        if (!Array.isArray(outputs) || outputs.length === 0) return ''
+        const last = outputs[outputs.length - 1]
+        const text = String(last.text ?? '').trim()
+        if (last.error === true) {
+          const lines = text.split('\n').map((line) => line.trim()).filter((line) => line !== '')
+          return (lines[lines.length - 1] ?? '').slice(0, 160)
+        }
+        return text.replace(/\s+/g, ' ').slice(0, 120)
+      }
+      function savedPreviewOfCell(cell) {
+        const outputs = Array.isArray(cell?.outputs) ? cell.outputs : []
+        if (outputs.length === 0) return ''
+        const last = outputs[outputs.length - 1]
+        if (last?.output_type === 'stream') {
+          const text = Array.isArray(last.text) ? last.text.join('') : String(last.text ?? '')
+          return text.replace(/\s+/g, ' ').slice(0, 120)
+        }
+        if (last?.output_type === 'error') return `${last.ename ?? 'Error'}: ${last.evalue ?? ''}`.slice(0, 160)
+        const data = last?.data !== null && typeof last?.data === 'object' ? last.data : {}
+        const text = typeof data['text/plain'] === 'string'
+          ? data['text/plain']
+          : typeof data['text/html'] === 'string'
+            ? stripTags(data['text/html'])
+            : typeof data['image/png'] === 'string' ? '[image/png]' : ''
+        return text.replace(/\s+/g, ' ').slice(0, 120)
+      }
+      function savedCellPayload(cell, index, includeOutputs, includeImages, maxChars) {
+        const rawSource = Array.isArray(cell?.source) ? cell.source.join('') : String(cell?.source ?? '')
+        const outputs = includeOutputs === true && Array.isArray(cell?.outputs)
+          ? cell.outputs.map((output) => savedOutput(output, includeImages, maxChars))
+          : []
+        return {
+          index,
+          cellType: cell?.cell_type ?? 'code',
+          executionCount: typeof cell?.execution_count === 'number' ? cell.execution_count : null,
+          active: false,
+          selected: false,
+          running: false,
+          source: truncateOutput(rawSource, maxChars, false),
+          outputPreview: includeOutputs === true ? savedPreview(outputs) : savedPreviewOfCell(cell),
+          ...(includeOutputs === true ? { outputs } : {}),
+          saved: true,
+        }
       }
       async function ensureCell(index, restore) {
         let cell = cellByIndex(index)
@@ -644,9 +758,10 @@ window.__ModuleLoader__.load({
         if (includeOutputs === true) payload.outputs = outputRecords(el, includeImages === true, maxChars)
         return payload
       }
-      async function collectCells(includeOutputs, includeImages, maxChars) {
+      async function collectCells(includeOutputs, includeImages, maxChars, budgetMs) {
         const outer = outerEl()
         const saved = outer?.scrollTop ?? 0
+        const deadline = Date.now() + (typeof budgetMs === 'number' ? budgetMs : 12_000)
         const byIndex = new Map()
         const collect = () => {
           for (const el of cellEls()) {
@@ -661,9 +776,14 @@ window.__ModuleLoader__.load({
           await sleep(90)
         }
         let guard = 0
+        let truncated = false
         while (guard < 500) {
           collect()
           if (!outer) break
+          if (Date.now() > deadline) {
+            truncated = true
+            break
+          }
           const before = outer.scrollTop
           outer.scrollTop = Math.min(outer.scrollHeight, outer.scrollTop + Math.max(240, outer.clientHeight * 0.72))
           await sleep(70)
@@ -676,7 +796,7 @@ window.__ModuleLoader__.load({
           outer.scrollTop = saved
           await sleep(40)
         }
-        return [...byIndex.values()].sort((left, right) => left.index - right.index)
+        return { cells: [...byIndex.values()].sort((left, right) => left.index - right.index), truncated }
       }
       function busyState() {
         const kernel = kernelInfo()
@@ -694,12 +814,16 @@ window.__ModuleLoader__.load({
         const cells = cellEls()
         const maxIndex = cells.reduce((max, el) => Math.max(max, Number(el.getAttribute('data-windowed-list-index')) || 0), -1)
         const state = busyState()
+        const active = document.activeElement
+        const activeEditable = active !== null && typeof active.closest === 'function' && active.closest('.cm-content') !== null
         return {
           isJupyterLab: q('#jp-main-dock-panel') !== null || q('.jp-NotebookPanel') !== null,
           url: location.href,
           title: document.title,
           busy: state.busy,
           runningCells: state.runningCells,
+          activeEditable,
+          mode: mode(),
           notebook: nb === null
             ? undefined
             : {
@@ -773,31 +897,78 @@ window.__ModuleLoader__.load({
           }
         }
         if (OP === 'cells') {
-          const cells = await collectCells(arg.includeOutputs !== false, arg.includeImages === true, arg.maxChars ?? 4000)
-          return { ok: true, value: { ...info(), cells, ...(arg.includeImages === true ? { imagesIncluded: true } : {}) } }
-        }
-        if (OP === 'read') {
-          const outer = outerEl()
-          const saved = outer?.scrollTop ?? 0
-          const cell = await ensureCell(arg.index, false)
-          if (cell === null) return { ok: false, error: `[no-cell] cell ${arg.index} is not in the notebook` }
-          const source = sourceOf(cell) ?? ''
-          const value = {
-            ...info(),
-            cell: {
-              index: arg.index,
-              cellType: cellTypeOf(cell),
-              executionCount: execCountOf(cell),
-              active: cell.classList.contains('jp-mod-active'),
-              source,
-              outputs: outputRecords(cell, arg.includeImages === true, arg.maxChars ?? 20_000),
+          const maxChars = arg.maxChars ?? 4000
+          const includeOutputs = arg.includeOutputs === true
+          const saved = await savedNotebook()
+          if (saved.ok) {
+            const cells = saved.content.cells.map((cell, index) => savedCellPayload(cell, index, includeOutputs, arg.includeImages === true, maxChars))
+            const activeIndex = Number(q('.jp-Cell.jp-mod-active')?.getAttribute('data-windowed-list-index'))
+            if (Number.isFinite(activeIndex) && cells[activeIndex] !== undefined) cells[activeIndex].active = true
+            const liveCount = cellEls().length
+            const stale = currentTab().dirty === true || (liveCount > 0 && liveCount !== cells.length)
+            return {
+              ok: true,
+              value: { ...info(), cells, source: 'saved', liveCellCount: liveCount, ...(stale ? { stale: true } : {}), ...(arg.includeImages === true ? { imagesIncluded: true } : {}) },
+            }
+          }
+          const collected = await collectCells(includeOutputs, arg.includeImages === true, maxChars, 12_000)
+          return {
+            ok: true,
+            value: {
+              ...info(),
+              cells: collected.cells,
+              source: 'live',
+              ...(collected.truncated ? { truncated: true } : {}),
+              ...(typeof saved.error === 'string' ? { fallbackError: saved.error } : {}),
             },
           }
+        }
+        if (OP === 'read') {
+          const maxChars = arg.maxChars ?? 20_000
+          const index = arg.index
+          const rendered = cellByIndex(index)
+          if (rendered !== null && visible(rendered)) {
+            const payload = cellPayload(rendered, true, arg.includeImages === true, maxChars)
+            return {
+              ok: true,
+              value: {
+                ...info(),
+                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: payload.active, source: payload.source, outputs: payload.outputs ?? [] },
+                source: 'live',
+              },
+            }
+          }
+          const saved = await savedNotebook()
+          if (saved.ok && index >= 0 && index < saved.content.cells.length) {
+            const payload = savedCellPayload(saved.content.cells[index], index, true, arg.includeImages === true, maxChars)
+            return {
+              ok: true,
+              value: {
+                ...info(),
+                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: false, source: payload.source, outputs: payload.outputs ?? [] },
+                source: 'saved',
+                ...(currentTab().dirty === true ? { stale: true } : {}),
+              },
+            }
+          }
+          const outer = outerEl()
+          const savedScroll = outer?.scrollTop ?? 0
+          const cell = await ensureCell(index, false)
+          if (cell === null) return { ok: false, error: `[no-cell] cell ${index} is not in the notebook` }
+          const payload = cellPayload(cell, true, arg.includeImages === true, maxChars)
           if (outer) {
-            outer.scrollTop = saved
+            outer.scrollTop = savedScroll
             await sleep(40)
           }
-          return { ok: true, value }
+          return {
+            ok: true,
+            value: {
+              ...info(),
+              cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: payload.active, source: payload.source, outputs: payload.outputs ?? [] },
+              source: 'live',
+              note: 'the cell was offscreen and the saved file could not be read, so the view moved to render it',
+            },
+          }
         }
         if (OP === 'ensureCell') {
           const cell = await ensureCell(arg.index, arg.restore === true)
@@ -1007,6 +1178,17 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Refuse focus-stealing work while the user is typing in a cell.
+     * @param webview - guest.
+     */
+    async function guardUserEditing(webview) {
+      const state = await guest(webview, { op: 'info' }, 12_000)
+      if (state.activeEditable === true) {
+        throw new Error('[user-editing] The user is editing a notebook cell. Do not steal focus or run/insert/delete/save while they type; wait until they finish, or ask them to click outside the editor, then retry.')
+      }
+    }
+
+    /**
      * Execute one bridge command.
      * @param ctx - client plugin context.
      * @param command - command frame from the Host.
@@ -1126,6 +1308,7 @@ window.__ModuleLoader__.load({
 
         if (action === 'edit') {
           await guardKernelBusy(webview, 'edit', command.index, command.run === true)
+          await guardUserEditing(webview)
           const edited = await guest(webview, { op: 'edit', index: command.index, source: command.source }, READ_TIMEOUT_MS)
           const cell = await guest(webview, { op: 'read', index: command.index, includeImages: command.includeImages === true, maxChars: command.maxChars ?? 20_000 }, READ_TIMEOUT_MS)
           let outputs
@@ -1157,6 +1340,7 @@ window.__ModuleLoader__.load({
 
         if (action === 'insert') {
           await guardKernelBusy(webview, 'insert', command.index, true)
+          await guardUserEditing(webview)
           const info = await guest(webview, { op: 'info' }, 10_000)
           const count = info.notebook?.cellCount ?? 0
           if (count < 1) throw new Error('[empty-notebook] the notebook has no cell to anchor an insertion')
@@ -1206,6 +1390,7 @@ window.__ModuleLoader__.load({
 
         if (action === 'delete') {
           await guardKernelBusy(webview, 'delete', command.index, true)
+          await guardUserEditing(webview)
           const indices = Array.isArray(command.indices) ? [...command.indices] : [command.index]
           const sorted = [...new Set(indices)].sort((left, right) => right - left)
           const infoBefore = await guest(webview, { op: 'info' }, 10_000)
@@ -1239,6 +1424,7 @@ window.__ModuleLoader__.load({
 
         if (action === 'run') {
           await guardKernelBusy(webview, 'run', command.index, true)
+          await guardUserEditing(webview)
           const info = await guest(webview, { op: 'info' }, 10_000)
           const count = info.notebook?.cellCount ?? 0
           let indices
@@ -1322,6 +1508,7 @@ window.__ModuleLoader__.load({
             const info = await guest(webview, { op: 'info' }, 10_000)
             return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, kernel: info.kernel }) }
           }
+          await guardUserEditing(webview)
           await ensureVisible(ctx, target.tabId, webview)
           const button = await guest(webview, { op: 'toolbarRect', command: commandName === 'restart' ? 'notebook:restart-kernel' : 'notebook:interrupt-kernel' }, 10_000)
           await nativeClick(webview, button)
@@ -1355,6 +1542,7 @@ window.__ModuleLoader__.load({
         }
 
         if (action === 'save') {
+          await guardUserEditing(webview)
           await ensureVisible(ctx, target.tabId, webview)
           const saved = await saveNotebook(webview)
           const info = await guest(webview, { op: 'info' }, 10_000)
@@ -1373,6 +1561,7 @@ window.__ModuleLoader__.load({
         }
 
         if (action === 'focus') {
+          await guardUserEditing(webview)
           await ensureVisible(ctx, target.tabId, webview)
           const targetCell = await guest(webview, { op: 'ensureCell', index: command.index }, READ_TIMEOUT_MS)
           await selectCell(webview, targetCell.prompt)

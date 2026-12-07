@@ -33,6 +33,8 @@ The package is not published to npm; `private` stays set on purpose.
 
 `jupyter` with actions `status`, `cells`, `read`, `outputs`, `edit`, `insert`, `delete`, `run`, `wait`, `kernel`, `save`, `focus`, `open`, `diagnose`. Indices are zero-based. `run` waits for long cells (default 180 s); if it returns `running`, call `wait` until the kernel is idle. The tool refuses `run`/`insert`/`delete` while the kernel is busy instead of queueing work.
 
+Reads do not move the notebook view: `cells` reads the saved `.ipynb` through the Jupyter contents API (marked `stale` when there are unsaved changes), and `read` uses the visible cell or the saved file. While your cursor is inside a cell editor, `run`/`edit`/`insert`/`delete`/`save`/`focus` return `[user-editing]` instead of stealing focus.
+
 See [docs/DETAIL.md](docs/DETAIL.md) for behavior, safety, and limits.
 
 ## Preset workflow instructions

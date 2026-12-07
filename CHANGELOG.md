@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- `cells` reads the saved notebook through the Jupyter contents API, so it no longer scrolls the page, no longer hangs on large notebooks, and returns every cell. Unsaved changes mark the result `stale`; the DOM path remains a bounded fallback.
+- `read`/`outputs` no longer move the view: a visible cell is read live, an offscreen cell is read from the saved file. The scrolling fallback is used only when the saved file cannot be read.
+- Run/edit/insert/delete/save/focus/kernel refuse with `[user-editing]` while the user is typing in a cell, instead of stealing focus.
+- The `cells` fallback stops at a 12-second budget and reports `truncated` instead of blocking.
+
 ## 0.3.0
 
 - Add editable preset workflow instructions (`PROMPT.md`). The default asks the agent to run test code in notebook cells instead of writing scratch scripts, to display plots inline instead of saving image files, and to wait on long-running cells.

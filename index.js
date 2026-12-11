@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.4.0'
+export const PLUGIN_VERSION = '0.4.1'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']
@@ -224,12 +224,13 @@ class PollWaiter {
   /**
    * Answer exactly once.
    * @param commands - commands delivered to this poll.
+   * @param cancelled - command ids the page should abort.
    */
-  answer(commands) {
+  answer(commands, cancelled = []) {
     if (this.answered) return
     this.answered = true
     clearTimeout(this.timer)
-    this.respond(commands)
+    this.respond(commands, cancelled)
   }
 }
 
@@ -257,6 +258,8 @@ class Bridge {
     this.lastHello = null
     /** @type {string | null} last browser-half error report */
     this.lastError = null
+    /** Whether the page should abort a command it is running or has queued. */
+    this.cancelIds = new Set()
     this.disposed = false
   }
 
@@ -308,22 +311,30 @@ class Bridge {
     const session = url.searchParams.get('session') ?? ''
     this.lastPollAt = Date.now()
 
+    const cancel = [...this.cancelIds]
+    this.cancelIds.clear()
     const immediate = this.queue.splice(0, this.queue.length)
-    if (immediate.length > 0) return writeJson(res, 200, { commands: immediate })
+    if (immediate.length > 0 || cancel.length > 0) return writeJson(res, 200, { commands: immediate, ...(cancel.length > 0 ? { cancel } : {}) })
 
     const previous = this.waiters.get(clientId)
     if (previous !== undefined) {
       this.waiters.delete(clientId)
       previous.answer([])
     }
-    const waiter = new PollWaiter(clientId, session, (commands) => {
-      writeJson(res, 200, { commands })
+    const waiter = new PollWaiter(clientId, session, (commands, cancelled) => {
+      writeJson(res, 200, { commands, ...(cancelled.length > 0 ? { cancel: cancelled } : {}) })
     })
     waiter.timer = setTimeout(() => {
       if (this.waiters.get(clientId) === waiter) this.waiters.delete(clientId)
       waiter.answer([])
     }, POLL_HOLD_MS)
     this.waiters.set(clientId, waiter)
+    if (this.cancelIds.size > 0) {
+      const cancelled = [...this.cancelIds]
+      this.cancelIds.clear()
+      this.waiters.delete(clientId)
+      waiter.answer([], cancelled)
+    }
     res.on('close', () => {
       if (this.waiters.get(clientId) === waiter) this.waiters.delete(clientId)
     })
@@ -427,6 +438,19 @@ class Bridge {
   }
 
   /**
+   * Ask the page to abort the command it is currently running.
+   * Answers a parked poll immediately so the page sees it while busy.
+   */
+  requestCancel(id) {
+    if (typeof id === 'string' && id !== '') this.cancelIds.add(id)
+    for (const [clientId, waiter] of [...this.waiters]) {
+      this.waiters.delete(clientId)
+      waiter.answer([], [...this.cancelIds])
+      this.cancelIds.clear()
+    }
+  }
+
+  /**
    * Send one command to the page half and await its answer.
    * @param command - command fields without id.
    * @param signal - caller cancellation.
@@ -451,10 +475,16 @@ class Bridge {
         reject(error)
       }
       const timer = setTimeout(() => {
-        if (this.pending.delete(id)) fail(new Error(`The Harness Web page did not answer within ${Math.round(resultTimeoutMs / 1000)}s; retry once the page is focused.`))
+        if (this.pending.delete(id)) {
+          this.requestCancel(id)
+          fail(new Error(`The Harness Web page did not answer within ${Math.round(resultTimeoutMs / 1000)}s; retry once the page is focused.`))
+        }
       }, resultTimeoutMs)
       const onAbort = () => {
-        if (this.pending.delete(id)) fail(abortError(signal?.reason))
+        if (this.pending.delete(id)) {
+          this.requestCancel(id)
+          fail(abortError(signal?.reason))
+        }
       }
       if (signal !== undefined) {
         if (signal.aborted) {
@@ -807,13 +837,19 @@ function renderJupyter(args, value) {
     }
   } else if (result.action === 'wait') {
     const waited = Math.round((typeof result.waitedMs === 'number' ? result.waitedMs : 0) / 1000)
-    lines.push(result.status === 'idle' ? `Kernel idle after ${waited}s.` : `Kernel still busy after ${waited}s.`)
+    lines.push(result.status === 'cancelled'
+      ? `Wait cancelled after ${waited}s.`
+      : result.status === 'idle' ? `Kernel idle after ${waited}s.` : `Kernel still busy after ${waited}s.`)
     if (kernel) lines.push(`Kernel: ${kernel.name ?? 'unknown'} (${kernel.status ?? 'unknown'}).`)
     if (result.cell) {
       lines.push(`[${result.cell.index}] ${result.cell.cellType}${result.cell.executionCount === null || result.cell.executionCount === undefined ? '' : ` exec=${result.cell.executionCount}`}`)
       lines.push('Outputs:', ...renderOutputs(result.cell.outputs, outputLimit))
     }
-    if (result.status !== 'idle') lines.push('Still busy: call "wait" again, or stop the execution with kernel interrupt.')
+    if (result.status === 'cancelled') {
+      lines.push('The command was cancelled; poll status before starting new work.')
+    } else if (result.status !== 'idle') {
+      lines.push('Still busy: call "wait" again, or stop the execution with kernel interrupt.')
+    }
   } else if (result.action === 'edit' || result.action === 'insert' || result.action === 'append' || result.action === 'delete' || result.action === 'focus' || result.action === 'save') {
     lines.push(typeof result.message === 'string' && result.message !== '' ? result.message : `${result.action} completed.`)
     if (result.cell) {

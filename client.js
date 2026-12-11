@@ -487,6 +487,7 @@ window.__ModuleLoader__.load({
         const rect = el.getBoundingClientRect()
         return rect.width > 1 && rect.height > 1
       }
+      const cancelled = () => window.__jupyterAgentCancel === true
       const rectCenter = (el) => {
         const rect = el.getBoundingClientRect()
         return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, width: rect.width, height: rect.height }
@@ -744,6 +745,11 @@ window.__ModuleLoader__.load({
         await sleep(70)
         let guard = 0
         while (guard < 400) {
+          if (cancelled()) {
+            outer.scrollTop = saved
+            await sleep(30)
+            return null
+          }
           cell = cellByIndex(index)
           if (cell && visible(cell)) {
             cell.scrollIntoView({ block: 'center' })
@@ -802,6 +808,10 @@ window.__ModuleLoader__.load({
         while (guard < 500) {
           collect()
           if (!outer) break
+          if (cancelled()) {
+            truncated = true
+            break
+          }
           if (Date.now() > deadline) {
             truncated = true
             break
@@ -907,6 +917,10 @@ window.__ModuleLoader__.load({
         let lastPrompt = ''
         let stable = 0
         while (Date.now() - started < timeoutMs) {
+          if (cancelled()) {
+            const cell = cellByIndex(index)
+            return { status: 'cancelled', prompt: cell ? promptText(cell) : '', kernel: kernelInfo() }
+          }
           const cell = cellByIndex(index)
           const prompt = cell ? promptText(cell) : ''
           const kernel = kernelInfo()
@@ -1101,6 +1115,9 @@ window.__ModuleLoader__.load({
           const started = Date.now()
           const budget = typeof arg.timeoutMs === 'number' ? arg.timeoutMs : 120_000
           while (Date.now() - started < budget) {
+            if (cancelled()) {
+              return { ok: true, value: { status: 'cancelled', kernel: busyState().kernel, waitedMs: Date.now() - started } }
+            }
             const state = busyState()
             if (!state.busy) {
               await sleep(250)
@@ -1242,7 +1259,7 @@ window.__ModuleLoader__.load({
       }
       return {
         index,
-        status: waited.status === 'timeout' ? 'running' : 'done',
+        status: waited.status === 'timeout' ? 'running' : waited.status === 'cancelled' ? 'cancelled' : 'done',
         timedOut: waited.status === 'timeout',
         executionCount: read.cell?.executionCount ?? null,
         outputs: read.cell?.outputs ?? [],
@@ -1293,9 +1310,10 @@ window.__ModuleLoader__.load({
      * Execute one bridge command.
      * @param ctx - client plugin context.
      * @param command - command frame from the Host.
+     * @param onTarget - receives the guest webview once the command resolves it.
      * @returns `{ ok, value?, error? }`; never throws.
      */
-    async function executeCommand(ctx, command) {
+    async function executeCommand(ctx, command, onTarget) {
       try {
         const sessionId = typeof command.sessionId === 'string' ? command.sessionId : ''
         const action = command.action
@@ -1375,7 +1393,13 @@ window.__ModuleLoader__.load({
 
         const target = resolveJupyterTab(ctx, sessionId, command.tabId)
         const webview = target.webview
+        onTarget?.(webview)
         if (action !== 'diagnose') {
+          try {
+            await runInGuest(webview, function clearAgentCancel() { window.__jupyterAgentCancel = false }, null, 5_000)
+          } catch {
+            /* the flag is best effort */
+          }
           const probe = await guest(webview, { op: 'info' }, 12_000)
           if (probe.isJupyterLab !== true) {
             throw new Error('[not-jupyter] The selected sidebar tab is not a JupyterLab page. Open the JupyterLab notebook in the sidebar browser first.')
@@ -2004,15 +2028,38 @@ window.__ModuleLoader__.load({
       const controller = new AbortController()
       const clientId = newClientId()
       let stopped = false
+      let current = null
+      let currentCommand = null
+      let activeWebview = null
+      const queue = []
+
+      /**
+       * Fetch with a local deadline so one hung request cannot stall the loop.
+       * @param url - request URL.
+       * @param init - fetch options.
+       * @param ms - deadline in milliseconds.
+       * @returns the response.
+       */
+      const fetchWithTimeout = async (url, init, ms) => {
+        const local = new AbortController()
+        const timer = setTimeout(() => local.abort(), ms)
+        const signal = typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([controller.signal, local.signal])
+          : local.signal
+        try {
+          return await fetch(url, { ...init, signal })
+        } finally {
+          clearTimeout(timer)
+        }
+      }
 
       const report = (payload) => {
         if (stopped) return
-        fetch(hostUrl(`${PLUGIN_ROOT}/report`), {
+        fetchWithTimeout(hostUrl(`${PLUGIN_ROOT}/report`), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ clientId, ...payload }),
-          signal: controller.signal,
-        }).catch(() => {})
+        }, 10_000).catch(() => {})
       }
 
       const sendResult = async (id, result) => {
@@ -2024,12 +2071,11 @@ window.__ModuleLoader__.load({
         })
         for (let attempt = 0; attempt < 4; attempt += 1) {
           try {
-            const response = await fetch(hostUrl(`${PLUGIN_ROOT}/result`), {
+            const response = await fetchWithTimeout(hostUrl(`${PLUGIN_ROOT}/result`), {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body,
-              signal: controller.signal,
-            })
+            }, 15_000)
             if (response.ok) return
           } catch {
             /* retry */
@@ -2038,18 +2084,81 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * Ask the guest to stop the long loop it is currently running.
+       */
+      const cancelActive = async () => {
+        const webview = activeWebview
+        if (webview === null) return
+        try {
+          await runInGuest(webview, function cancelAgentCommand() {
+            window.__jupyterAgentCancel = true
+          }, null, 5_000)
+        } catch {
+          /* best effort */
+        }
+      }
+
+      const drain = () => {
+        if (stopped || current !== null) return
+        const next = queue.shift()
+        if (next !== undefined) runCommand(next)
+      }
+
+      /**
+       * Run one command in the background so polling never stops.
+       * @param command - command frame.
+       */
+      const runCommand = (command) => {
+        currentCommand = command
+        const task = (async () => {
+          let result
+          try {
+            result = await withTimeout(
+              executeCommand(ctx, command, (webview) => { activeWebview = webview }),
+              330_000,
+              'The bridge command',
+            )
+          } catch (error) {
+            await cancelActive()
+            result = { ok: false, error: messageOf(error) }
+          }
+          await sendResult(command.id, result)
+        })().finally(() => {
+          current = null
+          currentCommand = null
+          activeWebview = null
+          drain()
+        })
+        current = task
+      }
+
       const pollOnce = async () => {
         const mounted = mountedSession(ctx)
         const query = `?clientId=${encodeURIComponent(clientId)}&session=${encodeURIComponent(mounted ?? '')}`
-        const response = await fetch(hostUrl(`${PLUGIN_ROOT}/poll`) + query, { signal: controller.signal })
+        const response = await fetchWithTimeout(hostUrl(`${PLUGIN_ROOT}/poll`) + query, {}, 35_000)
         if (!response.ok) throw new Error(`bridge poll failed with HTTP ${response.status}`)
         const payload = await response.json()
+        const cancelIds = Array.isArray(payload?.cancel) ? payload.cancel : []
+        const cancelSet = new Set(cancelIds)
+        for (const id of cancelIds) {
+          if (currentCommand !== null && currentCommand.id === id) await cancelActive()
+          const index = queue.findIndex((entry) => entry.id === id)
+          if (index !== -1) queue.splice(index, 1)
+        }
         const commands = Array.isArray(payload?.commands) ? payload.commands : []
         for (const command of commands) {
           if (stopped) return
           if (command === null || typeof command !== 'object' || typeof command.id !== 'string') continue
-          const result = await executeCommand(ctx, command)
-          await sendResult(command.id, result)
+          if (cancelSet.has(command.id)) continue
+          if (command.action === 'status') {
+            void executeCommand(ctx, command)
+              .then((result) => sendResult(command.id, result))
+              .catch((error) => sendResult(command.id, { ok: false, error: messageOf(error) }))
+            continue
+          }
+          if (current === null) runCommand(command)
+          else queue.push(command)
         }
       }
 

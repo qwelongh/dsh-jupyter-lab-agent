@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- The page bridge keeps long-polling while a command runs, so `jupyter status` still answers during a long `run`/`wait` instead of reporting "not connected".
+- Interrupting or timing out a tool call sends a per-command cancel id; the page aborts its `waitCell`/`waitIdle`/`cells`/`ensureCell` loops within about a second and drops the matching queued command. The bridge reconnects without reloading the Harness page.
+- Poll, result and report requests have local deadlines, so one hung HTTP request cannot stall the bridge loop.
+- A cancelled `run`/`wait` result is reported as `cancelled` instead of looking like a timeout.
+
 ## 0.4.0
 
 - Live-first reads again: `cells`/`read` use the live rendered notebook when it has unsaved changes and only fall back to the saved file when the notebook is clean (or when `sourceMode` asks for it). A large notebook no longer hangs: the live path stops at a 45-second budget and reports `truncated`.

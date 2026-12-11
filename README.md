@@ -37,6 +37,8 @@ For new analysis, use `append` (or `insert` without `index`) so the cell goes at
 
 Reads do not move the notebook view when the saved file is used. Focus-stealing actions wait up to 2.5 seconds for you to pause, then proceed; they no longer fail with `[user-editing]`.
 
+The page bridge keeps polling while a long command runs, and an interrupted tool call cancels its wait loop within about a second; `jupyter status` stays answerable throughout, so an interrupted call does not leave the plugin disconnected.
+
 See [docs/DETAIL.md](docs/DETAIL.md) for behavior, safety, and limits.
 
 ## Preset workflow instructions

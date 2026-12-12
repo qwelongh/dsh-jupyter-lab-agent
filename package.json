@@ -1,10 +1,19 @@
 {
   "name": "dsh-jupyter-lab-agent",
   "version": "0.4.1",
-  "private": true,
   "type": "module",
   "description": "Cell-level agent control for a JupyterLab notebook open in the right Sidebar: read, edit, insert, run, and inspect outputs in the live document and kernel.",
   "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "jupyterlab",
+    "jupyter",
+    "agent"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/qwelongh/dsh-jupyter-lab-agent.git"
@@ -35,6 +44,9 @@
   "engines": {
     "node": ">=20",
     "dsh": ">=0.2.2-rc.1 <0.3.0"
+  },
+  "scripts": {
+    "prepublishOnly": "node --check index.js && node --check client.js"
   },
   "dsh": {
     "manifestVersion": 1,

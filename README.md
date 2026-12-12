@@ -21,7 +21,13 @@ From a local checkout without git:
 dsh plugin --profile <profile> add D:\path\to\dsh-jupyter-lab-agent
 ```
 
-The package is not published to npm; `private` stays set on purpose.
+From npm, once the first npm release exists:
+
+```sh
+dsh plugin --profile <profile> add dsh-jupyter-lab-agent
+```
+
+Maintainers: see [PUBLISHING.md](PUBLISHING.md) for the one-time npm bootstrap and trusted-publishing setup.
 
 ## Use
 

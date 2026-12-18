@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'dsh-jupyter-lab-agent'
 
 /** Version reported by diagnostics; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.4.1'
+export const PLUGIN_VERSION = '0.6.4'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['webServer', 'connection', 'tools']
@@ -258,6 +258,10 @@ class Bridge {
     this.lastHello = null
     /** @type {string | null} last browser-half error report */
     this.lastError = null
+    /** @type {string | null} last diagnostics report sent by the page half */
+    this.lastDiagnostic = null
+    /** @type {number} when the diagnostics report arrived */
+    this.lastDiagnosticAt = 0
     /** Whether the page should abort a command it is running or has queued. */
     this.cancelIds = new Set()
     this.disposed = false
@@ -273,10 +277,15 @@ class Bridge {
    * @returns a disposer removing them.
    */
   registerRoutes() {
+    // DSH 0.3 gives every named route an admission policy that defaults to
+    // `required` (a live Peer), which a plugin bridge poll cannot present; the
+    // older releases ignore the extra `auth` field. The source checks in
+    // `connection` still apply to anonymous routes, and `fence()` keeps its own.
+    const route = (path, handler) => ({ kind: 'exact', path, auth: 'anonymous', handler })
     const disposers = [
-      this.ctx.webServer.register({ kind: 'exact', path: ROUTES.poll, handler: (req, res) => this.handlePoll(req, res) }),
-      this.ctx.webServer.register({ kind: 'exact', path: ROUTES.result, handler: (req, res) => this.handleResult(req, res) }),
-      this.ctx.webServer.register({ kind: 'exact', path: ROUTES.report, handler: (req, res) => this.handleReport(req, res) }),
+      this.ctx.webServer.register(route(ROUTES.poll, (req, res) => this.handlePoll(req, res))),
+      this.ctx.webServer.register(route(ROUTES.result, (req, res) => this.handleResult(req, res))),
+      this.ctx.webServer.register(route(ROUTES.report, (req, res) => this.handleReport(req, res))),
     ]
     return () => {
       for (const dispose of disposers) dispose()
@@ -285,12 +294,19 @@ class Bridge {
 
   /**
    * Admit or refuse one browser request.
+   *
+   * DSH 0.3 moved the request-source policy into the route admission event and
+   * removed `connection.requestRejection`; these routes are declared
+   * `auth: 'anonymous'`, so this check is only kept for older releases that
+   * still require it in the handler.
    * @param req - Node request.
    * @returns true when the request may be served.
    */
   fence(req) {
+    const connection = this.ctx.connection
+    if (connection === undefined || typeof connection.requestRejection !== 'function') return true
     try {
-      return this.ctx.connection.requestRejection(req) === undefined
+      return connection.requestRejection(req) === undefined
     } catch {
       return false
     }
@@ -393,6 +409,12 @@ class Bridge {
     } else if (typeof body.error === 'string' && body.error !== '') {
       this.lastError = body.error
     }
+    // A diagnostics report: surface the page's own view of a failure instead of
+    // asking the user to find DevTools.
+    if (typeof body.diagnostic === 'string' && body.diagnostic !== '') {
+      this.lastDiagnostic = body.diagnostic
+      this.lastDiagnosticAt = Date.now()
+    }
     return writeJson(res, 200, { ok: true })
   }
 
@@ -406,7 +428,10 @@ class Bridge {
       : this.lastHello === null
         ? ' The plugin\'s page half never reported in; check Settings > Plugins for a client-side load failure, then reload the Harness page.'
         : ` Last page-half report: carrier=${this.lastHello.carrier || 'unknown'}, mounted=${this.lastHello.mounted === '' ? 'none' : this.lastHello.mounted}, page=${this.lastHello.href}.`
-    return `The Harness Web page is not connected to the JupyterLab bridge. Open or reload the Harness page in this profile and retry.${detail}`
+    const diagnostic = this.lastDiagnostic !== null && Date.now() - this.lastDiagnosticAt < 10 * 60_000
+      ? ` Page diagnostics: ${this.lastDiagnostic}`
+      : ''
+    return `The Harness Web page is not connected to the JupyterLab bridge. Open or reload the Harness page in this profile and retry.${detail}${diagnostic}`
   }
 
   /**
@@ -526,12 +551,12 @@ const PARAMETERS = {
     },
     index: {
       type: 'number',
-      description: 'insert only: optional position. Omit to append at the end. Prefer append (or insert without index) for new analysis; the active cell is where the user is working, so do not insert there unless the user asks.',
+      description: 'Cell index for read/outputs/edit/delete/run/wait/focus. For insert it is the optional position; omit it (or use append) to add at the end. Do not insert at the active cell where the user is working unless they ask.',
     },
     indices: {
       type: 'array',
       items: { type: 'number' },
-      description: 'run only: the cells to execute in order. Alternative to index or all.',
+      description: 'run/delete: the cells to execute or remove. Run executes them in order; delete removes them from the bottom up so lower indices stay valid.',
     },
     all: {
       type: 'boolean',
@@ -552,7 +577,7 @@ const PARAMETERS = {
     },
     save: {
       type: 'boolean',
-      description: 'edit/insert/run only: save the notebook after the change (default false).',
+      description: 'edit/insert/append/delete/run only: save the notebook after the change (default false).',
     },
     includeOutputs: {
       type: 'boolean',
@@ -560,7 +585,7 @@ const PARAMETERS = {
     },
     includeImages: {
       type: 'boolean',
-      description: 'read/outputs/run only: return image outputs as attachments (default false).',
+      description: 'read/outputs/run/wait and edit/insert/append with run: return image outputs as attachments (default false).',
     },
     maxChars: {
       type: 'number',
@@ -617,7 +642,7 @@ const DESCRIPTION = [
   'Actions: status (attach state), cells (list every cell with a source preview and output summary), read (one cell source and outputs), outputs (one cell outputs), edit (replace a cell source), insert (create a cell at a position), append (add a cell at the end), delete, run (execute cells and wait for results), wait (block until the kernel is idle and return the finished cell), kernel (status/interrupt/restart), save, focus (reveal and select a cell), open (open a JupyterLab URL in the sidebar), diagnose.',
   'Cell indices are zero-based in notebook order. For new analysis, use append (or insert without index) so the new cell goes at the end; do not insert at the active cell where the user is inspecting or editing unless the user asks. status reports the active cell and the last cell.',
   'edit and insert change the document the user is looking at, so their changes appear immediately; run executes in the notebook kernel and returns the captured outputs. Read status first when unsure whether a JupyterLab page is attached.',
-  'A large-data cell may run for minutes. run waits up to its timeoutMs (default 180000) and every result reports the kernel status. When a run returns status "running", the kernel is still busy: call action "wait" (optionally with index) until it reports idle, then read the outputs. Do not run, insert, or delete while the kernel is Busy; those actions are rejected with [kernel-busy].',
+  'A large-data cell may run for minutes. run waits up to its timeoutMs (default 180000) and every result reports the kernel status. When a run returns status "running", the kernel is still busy: call action "wait" (optionally with index) until it reports idle, then read the outputs. Do not run, insert, append, or delete while the kernel is Busy; those actions are rejected with [kernel-busy]. Editing a different, non-running cell is allowed.',
   'Long outputs are capped per output by maxChars; an error output keeps the end of its traceback, so the exception line is not lost.',
   'Reads use auto mode by default: the saved notebook file when the notebook is clean (fast, no scrolling), and the live rendered cells when it has unsaved changes (accurate, may briefly scroll). Pass sourceMode "saved" or "live" to force one. Actions that run code or change cells wait up to 2.5 seconds for the user to pause instead of failing.',
 ].join(' ')
@@ -1025,7 +1050,7 @@ function registerTool(ctx, bridge) {
 
       const resultTimeout = action === 'run' || action === 'wait' || ((action === 'edit' || action === 'insert' || action === 'append') && command.run === true)
         ? RUN_TIMEOUT_MS
-        : action === 'cells' || action === 'read' || action === 'insert' || action === 'append' || action === 'edit'
+        : action === 'cells' || action === 'read' || action === 'insert' || action === 'append' || action === 'edit' || action === 'delete' || action === 'save'
           ? READ_TIMEOUT_MS
           : RESULT_TIMEOUT_MS
       const result = await bridge.dispatch(command, exec.signal, resultTimeout)

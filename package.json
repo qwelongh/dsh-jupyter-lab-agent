@@ -1,6 +1,6 @@
 {
   "name": "dsh-jupyter-lab-agent",
-  "version": "0.4.1",
+  "version": "0.6.4",
   "type": "module",
   "description": "Cell-level agent control for a JupyterLab notebook open in the right Sidebar: read, edit, insert, run, and inspect outputs in the live document and kernel.",
   "license": "MIT",
@@ -43,7 +43,7 @@
   ],
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.2-rc.1 <0.4.0"
   },
   "scripts": {
     "prepublishOnly": "node --check index.js && node --check client.js"

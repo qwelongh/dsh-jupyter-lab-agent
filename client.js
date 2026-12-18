@@ -32,7 +32,22 @@ window.__ModuleLoader__.load({
     const READ_TIMEOUT_MS = 60_000
     const RUN_TIMEOUT_MS = 300_000
     const NATIVE_SETTLE_MS = 90
+    /** Pause between UI steps so the notebook finishes rendering. */
+    const SETTLE_MS = 1000
     const OFFSCREEN_NOTE = 'The calling conversation is not the one on screen; the command ran on its hidden sidebar tab and is not visible right now.'
+    /** Recent mutating operations in this page, for `diagnose`. */
+    const operationJournal = []
+    let operationSequence = 0
+
+    /**
+     * Append one operation record to the in-memory journal.
+     * @param entry - operation facts.
+     */
+    function recordOperation(entry) {
+      operationSequence += 1
+      operationJournal.push({ operationId: `op-${operationSequence}`, at: Date.now(), ...entry })
+      if (operationJournal.length > 50) operationJournal.shift()
+    }
 
     const EN = {
       tab: { title: 'JupyterLab' },
@@ -443,8 +458,7 @@ window.__ModuleLoader__.load({
       try {
         webview.focus()
         webview.sendInputEvent(base)
-        if (printable) webview.sendInputEvent({ type: 'char', keyCode })
-        else if (keyCode === 'Enter') webview.sendInputEvent({ type: 'char', keyCode: '\r' })
+        if (!printable && keyCode === 'Enter') webview.sendInputEvent({ type: 'char', keyCode: '\r' })
         webview.sendInputEvent({ type: 'keyUp', keyCode, ...(modifiers.length > 0 ? { modifiers } : {}) })
       } catch (error) {
         throw new Error(`[native-input-failed] ${messageOf(error)}`)
@@ -455,6 +469,18 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Click one notebook toolbar button (insert/cut/save/interrupt/restart).
+     * A toolbar click acts on the active cell and does not depend on the
+     * keyboard shortcut's command-mode handling.
+     * @param webview - guest.
+     * @param command - JupyterLab command id, e.g. `notebook:cut-cell`.
+     */
+    async function clickToolbarCommand(webview, command) {
+      const button = await guest(webview, { op: 'toolbarRect', command }, 10_000)
+      await nativeClick(webview, button)
+    }
+
+    /**
      * Select one cell with native input and leave it in command mode.
      * @param webview - guest.
      * @param point - the cell prompt center.
@@ -462,6 +488,72 @@ window.__ModuleLoader__.load({
     async function selectCell(webview, point) {
       await nativeClick(webview, point)
       await nativeKey(webview, 'Escape')
+    }
+
+    /**
+     * Select one cell and verify the notebook really made it active.
+     *
+     * A click can miss while the windowed list re-renders; acting on the
+     * previous active cell (running, cutting or inserting below it) is worse
+     * than reporting the selection failure, so verify both the active index
+     * and command mode before returning.
+     * @param webview - guest.
+     * @param index - cell index to select.
+     * @returns the verified cell target and info.
+     */
+    async function selectCellAt(webview, index) {
+      let lastState
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const target = await guest(webview, { op: 'ensureCell', index, acceptVisible: true }, READ_TIMEOUT_MS)
+        await selectCell(webview, target.prompt)
+        await sleep(150)
+        const state = await guest(webview, { op: 'info' }, 10_000)
+        if (state.activeCellIndex === index && state.mode === 'Command') return { target, state }
+        lastState = state
+      }
+      throw new Error(`[select-failed] could not make cell ${index} the active cell (active cell ${lastState?.activeCellIndex ?? 'unknown'}, mode ${lastState?.mode ?? 'unknown'}). A click on the cell prompt did not take effect; retry after the notebook finishes rendering.`)
+    }
+
+    /**
+     * Give the notebook panel keyboard focus, so a shortcut reaches it.
+     *
+     * A re-rendered notebook can leave focus on the dock tab strip or another
+     * panel while the page still looks right; the shortcut then does nothing.
+     * Clicking the panel's blank area focuses the notebook without changing the
+     * selected cell.
+     * @param webview - guest.
+     * @returns true when the notebook reports it owns the focus afterwards.
+     */
+    async function focusNotebookPanel(webview) {
+      try {
+        const info = await guest(webview, { op: 'info' }, 10_000)
+        if (info.panelFocused === true) return true
+        const point = await guest(webview, { op: 'panelFocusPoint' }, 10_000)
+        if (point !== null && point !== undefined) {
+          await nativeClick(webview, point)
+          await sleep(80)
+        }
+        const after = await guest(webview, { op: 'info' }, 10_000)
+        return after.panelFocused === true
+      } catch {
+        return false
+      }
+    }
+
+    /**
+     * Select a notebook cell and leave it in command mode for `i,i`.
+     * @param webview - guest.
+     * @returns true when the notebook is in command mode afterwards.
+     */
+    async function focusNotebookCommand(webview) {
+      try {
+        const info = await guest(webview, { op: 'info' }, 10_000)
+        const index = info.activeCellIndex ?? 0
+        await selectCellAt(webview, index)
+        return true
+      } catch {
+        return false
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -494,10 +586,14 @@ window.__ModuleLoader__.load({
       }
       function panel() {
         const panels = qa('.jp-NotebookPanel')
-        const shown = panels.filter((entry) => visible(entry))
+        // JupyterLab can keep a detached copy of the previous notebook view in
+        // the DOM while it re-renders. A zero-size or disconnected copy must
+        // never win just because it still contains an active-cell marker.
+        const attached = panels.filter((entry) => entry.isConnected === true)
+        const shown = attached.filter((entry) => visible(entry))
         const focused = shown.find((entry) => doc.activeElement !== null && entry.contains(doc.activeElement))
         const withActiveCell = shown.find((entry) => entry.querySelector('.jp-Cell.jp-mod-active') !== null)
-        return focused ?? withActiveCell ?? shown[0] ?? panels[0] ?? null
+        return focused ?? withActiveCell ?? shown[0] ?? attached[0] ?? null
       }
       function notebook() {
         return panel()?.querySelector('.jp-Notebook') ?? null
@@ -531,8 +627,144 @@ window.__ModuleLoader__.load({
         const nb = notebook()
         return nb === null ? [] : qa('.jp-Cell', nb)
       }
+      /**
+       * Cells of the active notebook, one per windowed index.
+       *
+       * A notebook that was re-rendered (tab move, view change, data change)
+       * can leave a detached older panel in the DOM with its own `.jp-Cell`
+       * nodes; reading every match would mix two documents. A cell is kept only
+       * while it is attached to the document and owned by the active panel, and
+       * the first attached node for an index wins, so an index maps to exactly
+       * one row.
+       * @returns attached cell elements.
+       */
+      function uniqueCells() {
+        const owner = panel()
+        const byIndex = new Map()
+        for (const cell of cellEls()) {
+          if (cell.isConnected !== true) continue
+          const host = cell.closest('.jp-NotebookPanel')
+          if (owner !== null && host !== null && host !== owner) continue
+          const index = Number(cell.getAttribute('data-windowed-list-index'))
+          if (!Number.isFinite(index) || byIndex.has(index)) continue
+          byIndex.set(index, cell)
+        }
+        return [...byIndex.values()]
+      }
       function cellByIndex(index) {
-        return cellEls().find((entry) => Number(entry.getAttribute('data-windowed-list-index')) === index) ?? null
+        return uniqueCells().find((entry) => Number(entry.getAttribute('data-windowed-list-index')) === index) ?? null
+      }
+      /**
+       * Print a short content fingerprint of one cell, which tells a stale row
+       * apart from the row the model asked about.
+       * @param cell - live cell element.
+       * @returns type, length, hash and a snippet.
+       */
+      function cellFingerprint(cell) {
+        const text = (sourceOf(cell) ?? '').replace(/\s+/g, ' ').trim()
+        let hash = 0
+        for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) | 0
+        return `${cellTypeOf(cell)}:${text.length}:${(hash >>> 0).toString(36)}:${text.slice(0, 40)}`
+      }
+      /**
+       * Ask the windowed list to scroll to a row and render it.
+       *
+       * A large notebook renders only the rows inside the list's range; this
+       * moves the scroll position by an estimated fraction and lets the list
+       * render the target range.
+       * @param index - the windowed row.
+       * @returns true when the row is rendered afterwards.
+       */
+      async function scrollToRow(index) {
+        const outer = outerEl()
+        if (outer === null) return cellByIndex(index) !== null
+        const count = (() => {
+          // A windowed list reports its full row count only through its own
+          // scroll range; estimate rows from the height of one rendered cell.
+          const rendered = uniqueCells()
+          let rows = rendered.length
+          const first = rendered.find((cell) => visible(cell))
+          if (first !== undefined && first !== null) {
+            const cellHeight = first.getBoundingClientRect().height
+            if (cellHeight > 8) rows = Math.max(rows, Math.round(outer.scrollHeight / cellHeight))
+          }
+          return Math.max(rows, index + 1)
+        })()
+        for (let round = 0; round < 3; round += 1) {
+          outer.scrollTop = count > 1
+            ? Math.round((outer.scrollHeight - outer.clientHeight) * Math.min(1, Math.max(0, index / (count - 1))))
+            : outer.scrollHeight
+          await sleep(200)
+          if (cellByIndex(index) !== null) return true
+          const reached = outer.scrollTop >= outer.scrollHeight - outer.clientHeight - 2
+          if (reached) {
+            // The list stops short of the last row because its height is
+            // estimated from the rendered cells; nudge it past the end.
+            outer.scrollTop = outer.scrollHeight
+            await sleep(200)
+            if (cellByIndex(index) !== null) return true
+            break
+          }
+        }
+        return cellByIndex(index) !== null
+      }
+      /**
+       * Wait until a newly created cell is rendered at an index.
+       *
+       * A windowed notebook renders an added cell only when its range reaches
+       * it, so a fixed sleep is not enough; scroll toward it and accept the
+       * index only once a cell whose own index matches renders.
+       * @param index - expected windowed index of the new cell.
+       * @param timeoutMs - how long to keep trying.
+       * @returns the rendered cell, or null when it never appeared.
+       */
+      async function waitForIndex(index, timeoutMs) {
+        const outer = outerEl()
+        if (outer === null) return cellByIndex(index)
+        const saved = outer.scrollTop
+        const limit = typeof timeoutMs === 'number' ? timeoutMs : 6000
+        const deadline = Date.now() + limit
+        const found = () => cellByIndex(index)
+        try {
+          let cell = found()
+          if (cell !== null) return cell
+          // Jump to the end first: an appended cell lives at the bottom and the
+          // list renders the range around the viewport. Then scan from the top
+          // downward for a cell inserted in the middle.
+          const maxScroll = Math.max(0, outer.scrollHeight - outer.clientHeight)
+          outer.scrollTop = maxScroll
+          await sleep(140)
+          cell = found()
+          if (cell !== null) return cell
+          outer.scrollTop = 0
+          await sleep(140)
+          cell = found()
+          if (cell !== null) return cell
+          const step = Math.max(200, Math.round(outer.clientHeight * 0.7))
+          let guard = 0
+          while (Date.now() < deadline && guard < 400) {
+            if (cancelled()) break
+            const before = outer.scrollTop
+            outer.scrollTop = Math.min(maxScroll, outer.scrollTop + step)
+            await sleep(110)
+            cell = found()
+            if (cell !== null) return cell
+            if (outer.scrollTop === before) break
+            guard += 1
+          }
+          // The windowed list may not include every row in its scroll range;
+          // fractional scrolling can still bring the target into view.
+          if (Date.now() < deadline) await scrollToRow(index)
+          cell = found()
+          return cell
+        } finally {
+          // Keep the target visible. Restoring the old scroll position can
+          // immediately unmount the row that the caller is about to edit.
+          if (cellByIndex(index) === null) {
+            outer.scrollTop = saved
+            await sleep(40)
+          }
+        }
       }
       function cellTypeOf(el) {
         if (el.classList.contains('jp-MarkdownCell')) return 'markdown'
@@ -604,7 +836,11 @@ window.__ModuleLoader__.load({
         if (outs.length === 0) return ''
         const last = outs[outs.length - 1]
         const mime = last.getAttribute('data-mime-type') ?? ''
-        const raw = last.textContent ?? ''
+        // A rendered HTML table contains its stylesheet as text. Prefer the
+        // plain-text representation, then the rendered table's visible text.
+        const raw = mime === 'text/html'
+          ? (last.innerText ?? last.querySelector('table')?.innerText ?? stripTags(last.innerHTML ?? ''))
+          : (last.textContent ?? '')
         if (/stderr|error/i.test(mime)) {
           const lines = raw.split('\n').map((line) => line.trim()).filter((line) => line !== '')
           return (lines[lines.length - 1] ?? raw).slice(0, 160)
@@ -613,7 +849,62 @@ window.__ModuleLoader__.load({
       }
       function outerEl() {
         const nb = notebook()
-        return nb?.querySelector('.jp-WindowedPanel-outer') ?? q('.jp-WindowedPanel-outer')
+        if (nb === null) return q('.jp-WindowedPanel-outer')
+        const candidates = [
+          nb,
+          ...qa('.jp-WindowedPanel-outer, .jp-Notebook-scrollContainer, [class*="WindowedPanel"], [class*="scroll"]', nb),
+        ]
+        const scrolling = candidates.find((el) => {
+          try {
+            const style = getComputedStyle(el)
+            return el.scrollHeight > el.clientHeight + 8 && /(auto|scroll|overlay)/.test(style.overflowY)
+          } catch {
+            return false
+          }
+        })
+        return scrolling ?? nb.querySelector('.jp-WindowedPanel-outer') ?? nb
+      }
+      /**
+       * Describe the notebook's scroll container and rendered cell range.
+       * @returns diagnostic facts for `diagnose`.
+       */
+      function scrollInfo() {
+        const nb = notebook()
+        const outer = outerEl()
+        const describe = (el) => {
+          if (el === null || el === undefined) return null
+          const style = getComputedStyle(el)
+          return {
+            tag: el.tagName,
+            className: typeof el.className === 'string' ? el.className : '',
+            clientHeight: el.clientHeight,
+            scrollHeight: el.scrollHeight,
+            scrollTop: Math.round(el.scrollTop),
+            overflowY: style.overflowY,
+          }
+        }
+        const indices = uniqueCells().map((el) => Number(el.getAttribute('data-windowed-list-index'))).filter((value) => Number.isFinite(value))
+        return {
+          notebook: describe(nb),
+          outer: describe(outer),
+          outerIsNotebook: outer === nb,
+          renderedCount: indices.length,
+          minRenderedIndex: indices.length === 0 ? null : Math.min(...indices),
+          maxRenderedIndex: indices.length === 0 ? null : Math.max(...indices),
+          sampleCellAttributes: uniqueCells().slice(0, 2).map((el) => ({
+            index: el.getAttribute('data-windowed-list-index'),
+            attributes: [...el.attributes].map((attr) => `${attr.name}=${attr.value}`),
+          })),
+          markdownNodes: qa('.jp-MarkdownCell', nb).map((el) => ({
+            index: el.getAttribute('data-windowed-list-index'),
+            className: typeof el.className === 'string' ? el.className : '',
+          })),
+          notebookCellNodes: qa('.jp-Notebook-cell', nb).map((el) => ({
+            index: el.getAttribute('data-windowed-list-index'),
+            className: typeof el.className === 'string' ? el.className : '',
+          })),
+          panels: qa('.jp-NotebookPanel').map((el) => ({ connected: el.isConnected === true, visible: visible(el), className: typeof el.className === 'string' ? el.className : '' })),
+        }
       }
       function baseUrl() {
         const fromBody = typeof document.body?.dataset?.baseUrl === 'string' ? document.body.dataset.baseUrl : ''
@@ -715,6 +1006,9 @@ window.__ModuleLoader__.load({
       }
       function savedCellPayload(cell, index, includeOutputs, includeImages, maxChars) {
         const rawSource = Array.isArray(cell?.source) ? cell.source.join('') : String(cell?.source ?? '')
+        const normalized = rawSource.replace(/\s+/g, ' ').trim()
+        let hash = 0
+        for (let i = 0; i < normalized.length; i += 1) hash = (hash * 31 + normalized.charCodeAt(i)) | 0
         const outputs = includeOutputs === true && Array.isArray(cell?.outputs)
           ? cell.outputs.map((output) => savedOutput(output, includeImages, maxChars))
           : []
@@ -725,26 +1019,28 @@ window.__ModuleLoader__.load({
           active: false,
           selected: false,
           running: false,
+          fingerprint: `${cell?.cell_type ?? 'code'}:${normalized.length}:${(hash >>> 0).toString(36)}:${normalized.slice(0, 40)}`,
           source: truncateOutput(rawSource, maxChars, false),
           outputPreview: includeOutputs === true ? savedPreview(outputs) : savedPreviewOfCell(cell),
           ...(includeOutputs === true ? { outputs } : {}),
           saved: true,
         }
       }
-      async function ensureCell(index, restore) {
+      async function ensureCell(index, restore, acceptVisible) {
         let cell = cellByIndex(index)
-        if (cell && visible(cell)) {
+        if (cell && visible(cell) && ((cell.contentEditable === 'true') || acceptVisible === true)) {
           cell.scrollIntoView({ block: 'center' })
-          await sleep(70)
+          await sleep(250)
           return cellByIndex(index)
         }
         const outer = outerEl()
         if (!outer) return null
         const saved = outer.scrollTop
+        const deadline = Date.now() + 12_000
         outer.scrollTop = 0
-        await sleep(70)
+        await sleep(180)
         let guard = 0
-        while (guard < 400) {
+        while (guard < 400 && Date.now() < deadline) {
           if (cancelled()) {
             outer.scrollTop = saved
             await sleep(30)
@@ -753,7 +1049,7 @@ window.__ModuleLoader__.load({
           cell = cellByIndex(index)
           if (cell && visible(cell)) {
             cell.scrollIntoView({ block: 'center' })
-            await sleep(90)
+            await sleep(250)
             cell = cellByIndex(index)
             if (restore === true) {
               outer.scrollTop = saved
@@ -763,8 +1059,23 @@ window.__ModuleLoader__.load({
           }
           const before = outer.scrollTop
           outer.scrollTop = Math.min(outer.scrollHeight, outer.scrollTop + Math.max(240, outer.clientHeight * 0.72))
-          await sleep(70)
-          if (outer.scrollTop === before) break
+          await sleep(160)
+          if (outer.scrollTop === before) {
+            // Past the estimated end the list has not grown enough to include
+            // the row; the fractional scroll may still bring it into view.
+            if (await scrollToRow(index)) {
+              cell = cellByIndex(index)
+              if (cell !== null) {
+                if (restore === true) {
+                  outer.scrollTop = saved
+                  await sleep(50)
+                }
+                return cell
+              }
+            }
+            break
+          }
+          guard += 1
         }
         outer.scrollTop = saved
         await sleep(50)
@@ -780,6 +1091,7 @@ window.__ModuleLoader__.load({
           active: el.classList.contains('jp-mod-active'),
           selected: el.classList.contains('jp-mod-selected'),
           running: promptText(el) === '[*]:',
+          fingerprint: cellFingerprint(el),
           source: source === undefined ? '' : (source.length > maxChars ? `${source.slice(0, maxChars)}\n… (${source.length - maxChars} characters omitted)` : source),
           outputPreview: outputPreview(el),
         }
@@ -792,7 +1104,7 @@ window.__ModuleLoader__.load({
         const deadline = Date.now() + (typeof budgetMs === 'number' ? budgetMs : 12_000)
         const byIndex = new Map()
         const collect = () => {
-          for (const el of cellEls()) {
+          for (const el of uniqueCells()) {
             const index = Number(el.getAttribute('data-windowed-list-index'))
             if (Number.isFinite(index) && !byIndex.has(index) && visible(el)) {
               byIndex.set(index, cellPayload(el, includeOutputs, includeImages, maxChars))
@@ -821,6 +1133,18 @@ window.__ModuleLoader__.load({
           await sleep(70)
           if (outer.scrollTop === before) {
             collect()
+            // The DOM does not expose the document's total cell count. Use the
+            // saved file only as a bound for the live scan; if it is unavailable,
+            // make one bounded attempt past the last rendered row.
+            const seen = [...byIndex.keys()]
+            const highest = seen.length === 0 ? -1 : Math.max(...seen)
+            const savedForCount = await savedNotebook()
+            const total = savedForCount.ok ? savedForCount.content.cells.length : highest + 2
+            for (let target = highest + 1; target < total && Date.now() < deadline; target += 1) {
+              const reached = await waitForIndex(target, Math.min(2500, Math.max(200, deadline - Date.now())))
+              if (reached === null) break
+              collect()
+            }
             break
           }
         }
@@ -847,7 +1171,7 @@ window.__ModuleLoader__.load({
       }
       function busyState() {
         const kernel = kernelInfo()
-        const runningCells = cellEls()
+        const runningCells = uniqueCells()
           .filter((el) => promptText(el) === '[*]:')
           .map((el) => Number(el.getAttribute('data-windowed-list-index')))
           .filter((value) => Number.isFinite(value))
@@ -858,18 +1182,27 @@ window.__ModuleLoader__.load({
       function info() {
         const tab = currentTab()
         const nb = notebook()
-        const cells = cellEls()
-        const maxIndex = cells.reduce((max, el) => Math.max(max, Number(el.getAttribute('data-windowed-list-index')) || 0), -1)
+        const cells = uniqueCells()
+        const indices = cells.map((el) => Number(el.getAttribute('data-windowed-list-index'))).filter((value) => Number.isFinite(value))
+        const maxIndex = indices.length === 0 ? -1 : Math.max(...indices)
+        // JupyterLab's windowed list can leave a gap while it re-renders. The
+        // highest row index plus one is the document length; the number of DOM
+        // nodes currently mounted is only the rendered slice.
+        const cellCount = maxIndex + 1
         const state = busyState()
         const activity = activityState()
         const active = document.activeElement
         const activeEditable = active !== null && typeof active.closest === 'function' && active.closest('.cm-content') !== null
-        const activeCell = q('.jp-Cell.jp-mod-active')
+        // A hidden stale notebook panel can keep its own active-cell marker;
+        // only the active panel's cells describe what the user sees.
+        const activeCell = nb === null ? null : nb.querySelector('.jp-Cell.jp-mod-active')
         const activeCellIndex = activeCell === null ? undefined : Number(activeCell.getAttribute('data-windowed-list-index'))
-        const selectedCellIndices = qa('.jp-Cell.jp-mod-selected')
+        const selectedCellIndices = (nb === null ? [] : qa('.jp-Cell.jp-mod-selected', nb))
           .map((el) => Number(el.getAttribute('data-windowed-list-index')))
           .filter((value) => Number.isFinite(value))
         const lastCellIndex = maxIndex >= 0 ? maxIndex : undefined
+        const panels = qa('.jp-NotebookPanel')
+        const panelFocused = active !== null && active !== undefined && nb !== null && nb.contains(active)
         return {
           isJupyterLab: q('#jp-main-dock-panel') !== null || q('.jp-NotebookPanel') !== null,
           url: location.href,
@@ -877,15 +1210,21 @@ window.__ModuleLoader__.load({
           busy: state.busy,
           runningCells: state.runningCells,
           activeEditable,
+          panelFocused,
+          activeCellIndex,
           lastActivityAt: activity.at,
           mode: mode(),
-          notebook: nb === null
+          panelCount: panels.length,
+          attachedPanelCount: panels.filter((entry) => entry.isConnected === true).length,
+          notebook:
+            nb === null
             ? undefined
             : {
                 name: tab.label,
                 path: tab.path,
                 dirty: tab.dirty,
-                cellCount: Math.max(cells.length, maxIndex + 1),
+                cellCount,
+                renderedCellCount: cells.length,
                 lastCellIndex,
                 activeCellIndex,
                 selectedCellIndices,
@@ -911,10 +1250,34 @@ window.__ModuleLoader__.load({
         }
         return { dialogs: dialogs.length, buttons }
       }
-      async function waitCell(index, beforePrompt, timeoutMs) {
+      /**
+       * Block until the notebook's kernel is idle.
+       * @param budget - how long to wait, in milliseconds.
+       * @returns idle state, or timeout.
+       */
+      async function waitUntilIdle(budget) {
+        const started = Date.now()
+        const limit = typeof budget === 'number' ? budget : 120_000
+        while (Date.now() - started < limit) {
+          if (cancelled()) {
+            return { status: 'cancelled', kernel: busyState().kernel, waitedMs: Date.now() - started }
+          }
+          const state = busyState()
+          if (!state.busy) {
+            await sleep(250)
+            const again = busyState()
+            if (!again.busy) {
+              return { status: 'idle', kernel: again.kernel, waitedMs: Date.now() - started }
+            }
+          }
+          await sleep(300)
+        }
+        const state = busyState()
+        return { status: 'timeout', kernel: state.kernel, runningCells: state.runningCells, waitedMs: Date.now() - started }
+      }
+      async function waitCell(index, beforePrompt, timeoutMs, beforeExecutionCount) {
         const started = Date.now()
         let busySeen = false
-        let lastPrompt = ''
         let stable = 0
         while (Date.now() - started < timeoutMs) {
           if (cancelled()) {
@@ -923,6 +1286,7 @@ window.__ModuleLoader__.load({
           }
           const cell = cellByIndex(index)
           const prompt = cell ? promptText(cell) : ''
+          const executionCount = cell ? execCountOf(cell) : null
           const kernel = kernelInfo()
           const busy = kernel.status === 'Busy' || prompt === '[*]:'
           if (busy) busySeen = true
@@ -930,13 +1294,18 @@ window.__ModuleLoader__.load({
             await sleep(140)
             return { status: 'done', prompt: promptText(cellByIndex(index)), kernel: kernelInfo() }
           }
-          if (!busySeen && prompt !== '' && prompt !== beforePrompt && !busy) {
+          // A fast cell can finish between two polls, so the Busy state may
+          // never be observed. A changed execution count is positive evidence
+          // that this run completed; an unchanged prompt alone is not.
+          const executed = typeof beforeExecutionCount === 'number'
+            && typeof executionCount === 'number'
+            && executionCount > beforeExecutionCount
+          if (!busy && (executed || (!busySeen && prompt !== '' && prompt !== beforePrompt))) {
             stable += 1
             if (stable >= 2) return { status: 'done', prompt, kernel }
           } else {
             stable = 0
           }
-          if (prompt !== lastPrompt) lastPrompt = prompt
           await sleep(110)
         }
         const cell = cellByIndex(index)
@@ -944,6 +1313,127 @@ window.__ModuleLoader__.load({
       }
       async function runOp() {
         if (OP === 'info') return { ok: true, value: info() }
+        if (OP === 'tail') {
+          // Scroll to the end repeatedly until the rendered range stops growing.
+          // This gives an authoritative "last cell index + 1" even for a
+          // windowed notebook viewed at the top, where info() only sees the
+          // rendered slice.
+          const outer = outerEl()
+          const deadline = Date.now() + (typeof arg.timeoutMs === 'number' ? arg.timeoutMs : 6000)
+          let last = -1
+          let stable = 0
+          for (let round = 0; round < 40; round += 1) {
+            let max = -1
+            for (const el of uniqueCells()) {
+              const value = Number(el.getAttribute('data-windowed-list-index'))
+              if (Number.isFinite(value) && value > max) max = value
+            }
+            if (max > last) {
+              last = max
+              stable = 0
+            } else {
+              stable += 1
+            }
+            if (outer !== null) {
+              outer.scrollTop = outer.scrollHeight
+            }
+            await sleep(150)
+            if (stable >= 4) break
+            if (Date.now() > deadline) break
+          }
+          return { ok: true, value: { count: last + 1, lastCellIndex: last } }
+        }
+        if (OP === 'savedCount') {
+          const saved = await savedNotebook()
+          return { ok: true, value: { ok: saved.ok, count: saved.ok ? saved.content.cells.length : undefined, error: saved.ok ? undefined : saved.error } }
+        }
+        if (OP === 'savedSnapshot') {
+          const saved = await savedNotebook()
+          if (!saved.ok) return { ok: false, error: saved.error }
+          const cells = saved.content.cells.map((cell, index) => {
+            const payload = savedCellPayload(cell, index, false, false, 200)
+            return { index, cellType: payload.cellType, fingerprint: payload.fingerprint, executionCount: payload.executionCount }
+          })
+          return { ok: true, value: { cells, scan: { complete: true, source: 'saved' } } }
+        }
+        if (OP === 'snapshot') {
+          // Complete live-document scan: scroll through the windowed list and
+          // collect every cell's type, fingerprint and execution count. Gaps
+          // are filled explicitly, and the scan reports whether it is complete
+          // enough to compare before/after states.
+          const startedAt = Date.now()
+          const outer = outerEl()
+          const savedScroll = outer?.scrollTop ?? 0
+          const byIndex = new Map()
+          const collect = () => {
+            for (const el of uniqueCells()) {
+              // A windowed cell that is scrolled out can remain in the DOM with
+              // display:none and an empty editor; only collect cells whose
+              // rendered content is actually available.
+              if (!visible(el)) continue
+              const index = Number(el.getAttribute('data-windowed-list-index'))
+              if (!Number.isFinite(index) || byIndex.has(index)) continue
+              byIndex.set(index, {
+                index,
+                cellType: cellTypeOf(el),
+                fingerprint: cellFingerprint(el),
+                executionCount: execCountOf(el),
+              })
+            }
+          }
+          let reachedTail = false
+          if (outer === null) {
+            collect()
+            reachedTail = true
+          } else {
+            const deadline = Date.now() + (typeof arg.timeoutMs === 'number' ? arg.timeoutMs : 12_000)
+            outer.scrollTop = 0
+            await sleep(120)
+            collect()
+            let guard = 0
+            while (Date.now() < deadline && guard < 300) {
+              if (cancelled()) break
+              const before = outer.scrollTop
+              // Viewport-height steps tile the whole scroll range, so no cell
+              // can hide between two steps; this also keeps the scan short.
+              outer.scrollTop = Math.min(outer.scrollHeight, outer.scrollTop + Math.max(200, outer.clientHeight))
+              await sleep(80)
+              collect()
+              if (outer.scrollTop === before) {
+                reachedTail = true
+                collect()
+                break
+              }
+              guard += 1
+            }
+            const maxObserved = byIndex.size === 0 ? -1 : Math.max(...byIndex.keys())
+            for (let index = 0; index <= maxObserved && Date.now() < deadline; index += 1) {
+              if (byIndex.has(index)) continue
+              const cell = await waitForIndex(index, Math.min(2000, Math.max(200, deadline - Date.now())))
+              if (cell !== null) collect()
+            }
+            collect()
+            outer.scrollTop = savedScroll
+            await sleep(60)
+          }
+          const indices = [...byIndex.keys()].sort((left, right) => left - right)
+          const maxIndex = indices.length === 0 ? -1 : indices[indices.length - 1]
+          const hasIndexGap = indices.length === 0 || indices[0] !== 0 || indices.length !== maxIndex + 1
+          return {
+            ok: true,
+            value: {
+              cells: indices.map((index) => byIndex.get(index)),
+              scan: {
+                startedAt,
+                completedAt: Date.now(),
+                reachedTail,
+                observedIndices: indices,
+                hasIndexGap,
+                complete: reachedTail && !hasIndexGap,
+              },
+            },
+          }
+        }
         if (OP === 'agentInput') {
           const state = activityState()
           if (arg.active === true) {
@@ -954,17 +1444,23 @@ window.__ModuleLoader__.load({
           }
           return { ok: true, value: { agent: state.agent, at: state.at } }
         }
+        if (OP === 'scrollInfo') {
+          return { ok: true, value: scrollInfo() }
+        }
         if (OP === 'diagnose') {
           return {
             ok: true,
             value: {
               appRoot: q('#jp-main-dock-panel') !== null,
               notebook: notebook() !== null,
-              cellCount: cellEls().length,
+              cellCount: info().notebook?.cellCount ?? 0,
+              renderedCellCount: uniqueCells().length,
               codeMirror: q('.cm-content') !== null,
-              toolbarCommands: qa('.jp-NotebookPanel-toolbar [data-command]').map((el) => el.getAttribute('data-command')),
+              toolbarCommands: [...new Set(qa('.jp-NotebookPanel-toolbar [data-command]', panel()).map((el) => el.getAttribute('data-command')))],
               hasAppGlobal: typeof window.jupyterapp !== 'undefined',
               statusbar: q('#jp-main-statusbar') !== null,
+              renderedIndices: uniqueCells().map((el) => Number(el.getAttribute('data-windowed-list-index'))).filter((value) => Number.isFinite(value)),
+              scroll: scrollInfo(),
             },
           }
         }
@@ -976,10 +1472,12 @@ window.__ModuleLoader__.load({
           const preferSaved = mode === 'saved' || (mode === 'auto' && !dirty)
           const savedValue = (saved) => {
             const cells = saved.content.cells.map((cell, index) => savedCellPayload(cell, index, includeOutputs, arg.includeImages === true, maxChars))
-            const activeIndex = Number(q('.jp-Cell.jp-mod-active')?.getAttribute('data-windowed-list-index'))
+            const activeIndex = Number(notebook()?.querySelector('.jp-Cell.jp-mod-active')?.getAttribute('data-windowed-list-index'))
             if (Number.isFinite(activeIndex) && cells[activeIndex] !== undefined) cells[activeIndex].active = true
-            const liveCount = cellEls().length
-            const stale = dirty || (liveCount > 0 && liveCount !== cells.length)
+            const liveCount = info().notebook?.cellCount ?? 0
+            // A windowed list renders only part of the document. Fewer rendered
+            // rows than saved cells is normal, not evidence of a stale file.
+            const stale = dirty
             return {
               ...info(),
               cells,
@@ -1019,18 +1517,6 @@ window.__ModuleLoader__.load({
         if (OP === 'read') {
           const maxChars = arg.maxChars ?? 20_000
           const index = arg.index
-          const rendered = cellByIndex(index)
-          if (rendered !== null && visible(rendered)) {
-            const payload = cellPayload(rendered, true, arg.includeImages === true, maxChars)
-            return {
-              ok: true,
-              value: {
-                ...info(),
-                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: payload.active, source: payload.source, outputs: payload.outputs ?? [] },
-                source: 'live',
-              },
-            }
-          }
           const mode = arg.sourceMode === 'live' || arg.sourceMode === 'saved' ? arg.sourceMode : 'auto'
           const dirty = currentTab().dirty === true
           const preferSaved = mode === 'saved' || (mode === 'auto' && !dirty)
@@ -1042,20 +1528,29 @@ window.__ModuleLoader__.load({
               ok: true,
               value: {
                 ...info(),
-                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: false, source: payload.source, outputs: payload.outputs ?? [] },
+                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: false, source: payload.source, outputs: payload.outputs ?? [], fingerprint: payload.fingerprint },
                 source: 'saved',
                 ...(dirty ? { stale: true } : {}),
               },
             }
           }
-          if (preferSaved) {
-            const value = await readSaved()
-            if (value !== undefined) return value
-          }
-          const outer = outerEl()
-          const savedScroll = outer?.scrollTop ?? 0
-          const cell = await ensureCell(index, false)
-          if (cell !== null) {
+          const readLive = async () => {
+            const rendered = cellByIndex(index)
+            if (rendered !== null && visible(rendered)) {
+              const payload = cellPayload(rendered, true, arg.includeImages === true, maxChars)
+              return {
+                ok: true,
+                value: {
+                  ...info(),
+                  cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: payload.active, source: payload.source, outputs: payload.outputs ?? [], fingerprint: payload.fingerprint },
+                  source: 'live',
+                },
+              }
+            }
+            const outer = outerEl()
+            const savedScroll = outer?.scrollTop ?? 0
+            const cell = await ensureCell(index, false, true)
+            if (cell === null) return undefined
             const payload = cellPayload(cell, true, arg.includeImages === true, maxChars)
             if (outer) {
               outer.scrollTop = savedScroll
@@ -1065,20 +1560,27 @@ window.__ModuleLoader__.load({
               ok: true,
               value: {
                 ...info(),
-                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: payload.active, source: payload.source, outputs: payload.outputs ?? [] },
+                cell: { index, cellType: payload.cellType, executionCount: payload.executionCount, active: payload.active, source: payload.source, outputs: payload.outputs ?? [], fingerprint: payload.fingerprint },
                 source: 'live',
-                ...(preferSaved ? {} : { note: 'the cell was offscreen; the view moved briefly to render it' }),
+                ...(mode === 'live' ? {} : { note: 'the cell was offscreen; the view moved briefly to render it' }),
               },
             }
           }
+          if (preferSaved) {
+            const value = await readSaved()
+            if (value !== undefined) return value
+            if (mode === 'saved') return { ok: false, error: `[no-cell] cell ${index} is not in the saved notebook` }
+          }
+          const liveValue = await readLive()
+          if (liveValue !== undefined) return liveValue
           if (!preferSaved) {
             const value = await readSaved()
             if (value !== undefined) return value
           }
-          return { ok: false, error: `[no-cell] cell ${index} is not in the notebook` }
+          return { ok: false, error: `[no-cell] cell ${index} is not in the notebook (or it never rendered at that index; retry with sourceMode "saved")` }
         }
         if (OP === 'ensureCell') {
-          const cell = await ensureCell(arg.index, arg.restore === true)
+          const cell = await ensureCell(arg.index, arg.restore === true, arg.acceptVisible === true)
           if (cell === null) return { ok: false, error: `[no-cell] cell ${arg.index} is not in the notebook` }
           const prompt = cell.querySelector('.jp-InputArea-prompt')
           return {
@@ -1089,8 +1591,14 @@ window.__ModuleLoader__.load({
               prompt: prompt ? rectCenter(prompt) : rectCenter(cell),
               active: cell.classList.contains('jp-mod-active'),
               promptText: promptText(cell),
+              fingerprint: cellFingerprint(cell),
             },
           }
+        }
+        if (OP === 'waitCellIndex') {
+          const cell = await waitForIndex(arg.index, arg.timeoutMs ?? 6000)
+          if (cell === null) return { ok: false, error: `[no-cell] cell ${arg.index} never rendered; the windowed notebook may not have created it` }
+          return { ok: true, value: { index: arg.index, cellType: cellTypeOf(cell), fingerprint: cellFingerprint(cell) } }
         }
         if (OP === 'cellState') {
           const cell = cellByIndex(arg.index)
@@ -1099,6 +1607,7 @@ window.__ModuleLoader__.load({
             ok: true,
             value: {
               index: arg.index,
+              cellType: cellTypeOf(cell),
               prompt: promptText(cell),
               executionCount: execCountOf(cell),
               outputCount: qa('.jp-OutputArea-output', cell).length,
@@ -1109,34 +1618,21 @@ window.__ModuleLoader__.load({
           }
         }
         if (OP === 'waitCell') {
-          return { ok: true, value: await waitCell(arg.index, arg.beforePrompt ?? '', arg.timeoutMs ?? 30_000) }
+          return { ok: true, value: await waitCell(arg.index, arg.beforePrompt ?? '', arg.timeoutMs ?? 30_000, arg.beforeExecutionCount) }
         }
         if (OP === 'waitIdle') {
-          const started = Date.now()
-          const budget = typeof arg.timeoutMs === 'number' ? arg.timeoutMs : 120_000
-          while (Date.now() - started < budget) {
-            if (cancelled()) {
-              return { ok: true, value: { status: 'cancelled', kernel: busyState().kernel, waitedMs: Date.now() - started } }
-            }
-            const state = busyState()
-            if (!state.busy) {
-              await sleep(250)
-              const again = busyState()
-              if (!again.busy) {
-                return { ok: true, value: { status: 'idle', kernel: again.kernel, waitedMs: Date.now() - started } }
-              }
-            }
-            await sleep(300)
-          }
-          const state = busyState()
-          return { ok: true, value: { status: 'timeout', kernel: state.kernel, runningCells: state.runningCells, waitedMs: Date.now() - started } }
+          return { ok: true, value: await waitUntilIdle(arg.timeoutMs ?? 120_000) }
         }
         if (OP === 'edit') {
-          const cell = await ensureCell(arg.index, false)
+          const cell = await ensureCell(arg.index, false, true)
           if (cell === null) return { ok: false, error: `[no-cell] cell ${arg.index} is not in the notebook` }
+          const before = cellFingerprint(cell)
           const content = cell.querySelector('.cm-content')
-          if (!content) return { ok: false, error: `[cell-not-rendered] cell ${arg.index} has no editor surface; scroll it into view and retry` }
+          if (!content) return { ok: false, error: `[cell-not-rendered] cell ${arg.index} has no editor surface; scroll it into view in JupyterLab, then retry` }
+          // Let CodeMirror attach its input handlers after the row is revealed.
+          await sleep(250)
           content.focus()
+          await sleep(100)
           const selection = window.getSelection()
           const range = doc.createRange()
           range.selectNodeContents(content)
@@ -1144,11 +1640,32 @@ window.__ModuleLoader__.load({
           selection.addRange(range)
           const source = typeof arg.source === 'string' ? arg.source : ''
           let ok = false
-          if (source === '') ok = doc.execCommand('delete')
-          else ok = doc.execCommand('insertText', false, source)
+          if (source === '') {
+            ok = doc.execCommand('delete')
+          } else {
+            // Insert in small chunks and yield between them. A large single
+            // insertText can keep CodeMirror's update loop busy for seconds.
+            let offset = 0
+            while (offset < source.length) {
+              const piece = source.slice(offset, offset + 500)
+              const inserted = doc.execCommand('insertText', false, piece)
+              if (!inserted) break
+              ok = true
+              offset += piece.length
+              if (offset < source.length) await sleep(40)
+            }
+          }
           if (doc.activeElement && typeof doc.activeElement.blur === 'function') doc.activeElement.blur()
-          await sleep(90)
-          const written = sourceOf(cell) ?? ''
+          await sleep(200)
+          // CodeMirror can replace the cell node while committing a large edit.
+          // Read the current node at the same index, not the detached old one.
+          const current = cellByIndex(arg.index) ?? cell
+          const written = sourceOf(current) ?? ''
+          const expected = source.replace(/\s+/g, ' ').trim()
+          const actual = written.replace(/\s+/g, ' ').trim()
+          if (!ok || actual !== expected) {
+            return { ok: false, error: `[write-mismatch] cell ${arg.index} did not receive the requested source (${actual.length}/${expected.length} normalized characters). Retry after the notebook finishes rendering.` }
+          }
           return {
             ok: true,
             value: {
@@ -1156,12 +1673,26 @@ window.__ModuleLoader__.load({
               applied: ok,
               written: written.length > 400 ? `${written.slice(0, 400)}…` : written,
               prompt: promptText(cell),
-              cell: rectCenter(cell),
+              before,
+              after: cellFingerprint(current),
+              cell: rectCenter(current),
             },
           }
         }
+        if (OP === 'panelFocusPoint') {
+          const panel = qa('.jp-NotebookPanel').find((entry) => visible(entry))
+          if (!panel) return { ok: false, error: '[no-panel] no visible notebook panel' }
+          const rect = panel.getBoundingClientRect()
+          // The area right of the toolbar buttons is part of the tab strip's
+          // panel and focuses the notebook when clicked.
+          const toolbar = q('.jp-NotebookPanel-toolbar', panel)
+          const toolbarRect = toolbar ? toolbar.getBoundingClientRect() : null
+          const y = toolbarRect ? toolbarRect.y + toolbarRect.height / 2 : rect.y + 16
+          return { ok: true, value: { x: Math.round(rect.right - 24), y: Math.round(y) } }
+        }
         if (OP === 'toolbarRect') {
-          const button = qa('.jp-NotebookPanel-toolbar [data-command]').find((el) => el.getAttribute('data-command') === arg.command)
+          const owner = panel()
+          const button = qa('.jp-NotebookPanel-toolbar [data-command]', owner).find((el) => el.getAttribute('data-command') === arg.command)
           if (!button) return { ok: false, error: `[no-toolbar-button] "${arg.command}" is not in the notebook toolbar` }
           return { ok: true, value: { command: arg.command, ...rectCenter(button) } }
         }
@@ -1209,30 +1740,72 @@ window.__ModuleLoader__.load({
       return value
     }
 
-    /** @returns the platform accelerator modifier for Ctrl/Cmd shortcuts. */
-    function accelModifiers() {
-      try {
-        return /mac|iphone|ipad/i.test(String(navigator.platform || navigator.userAgent || '')) ? ['meta'] : ['control']
-      } catch {
-        return ['control']
-      }
-    }
-
     /**
      * Save the notebook with the trusted shortcut and wait for the dirty mark.
      * @param webview - guest.
      * @returns `{ saved, dirty }`.
      */
     async function saveNotebook(webview) {
-      await nativeKey(webview, 's', accelModifiers(), false)
-      const deadline = Date.now() + 6000
-      while (Date.now() < deadline) {
-        const current = await guest(webview, { op: 'info' }, 10_000)
-        if (current.notebook !== undefined && current.notebook.dirty !== true) return { saved: true, dirty: false }
-        await sleep(200)
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await focusNotebookPanel(webview)
+        await clickToolbarCommand(webview, 'docmanager:save')
+        const deadline = Date.now() + 6000
+        while (Date.now() < deadline) {
+          const current = await guest(webview, { op: 'info' }, 10_000)
+          if (current.notebook !== undefined && current.notebook.dirty === false) return { saved: true, dirty: false }
+          await sleep(200)
+        }
       }
       const current = await guest(webview, { op: 'info' }, 10_000)
-      return { saved: false, dirty: current.notebook?.dirty !== false }
+      return { saved: current.notebook?.dirty === false, dirty: current.notebook?.dirty !== false }
+    }
+
+    /**
+     * Save the notebook and cross-check the saved file's cell count against
+     * the live document, so a raced or failed save is not silently accepted.
+     * @param webview - guest.
+     * @returns `{ saved, dirty }`.
+     */
+    async function saveAndVerify(webview) {
+      const before = await takeSnapshot(webview).catch(() => undefined)
+      const saved = await saveNotebook(webview)
+      if (saved.saved && before !== undefined && before.scan?.complete === true) {
+        const savedSnap = await guest(webview, { op: 'savedSnapshot' }, 20_000).catch(() => undefined)
+        if (savedSnap !== undefined && savedSnap.scan?.complete === true) {
+          if (!sameCellTokens(before.cells, savedSnap.cells)) {
+            throw new Error(`[save-verify-failed] the saved file has ${savedSnap.cells.length} cells and the live notebook ${before.cells.length}, but their content differs; the save may have raced with another edit.`)
+          }
+        } else {
+          const savedCount = await guest(webview, { op: 'savedCount' }, 15_000).catch(() => undefined)
+          if (savedCount !== undefined && savedCount.ok === true && typeof savedCount.count === 'number' && savedCount.count !== before.cells.length) {
+            throw new Error(`[save-verify-failed] the saved file reports ${savedCount.count} cells but the live notebook reports ${before.cells.length}; the save may have raced with another edit.`)
+          }
+        }
+      }
+      return saved
+    }
+
+    /**
+     * Take a complete live-document snapshot (cell order, type, fingerprint,
+     * execution count) with its scan metadata.
+     * @param webview - guest.
+     * @returns the snapshot.
+     */
+    async function takeSnapshot(webview) {
+      const value = await guest(webview, { op: 'snapshot', timeoutMs: 25_000 }, 35_000)
+      return value
+    }
+
+    /** @param cells - snapshot cells. @returns comparable tokens. */
+    function cellTokens(cells) {
+      return cells.map((cell) => `${cell.cellType}|${cell.fingerprint}`)
+    }
+
+    /** @param left - first cells. @param right - second cells. @returns true when sequences match. */
+    function sameCellTokens(left, right) {
+      const a = cellTokens(left)
+      const b = cellTokens(right)
+      return a.length === b.length && a.every((token, index) => token === b[index])
     }
 
     /**
@@ -1245,11 +1818,14 @@ window.__ModuleLoader__.load({
      * @returns `{ index, status, executionCount, outputs, timedOut }`.
      */
     async function runCell(webview, index, timeoutMs, includeImages, maxChars) {
-      const target = await guest(webview, { op: 'ensureCell', index })
-      await selectCell(webview, target.prompt)
+      await selectCellAt(webview, index)
+      await sleep(SETTLE_MS)
       const before = await guest(webview, { op: 'cellState', index })
       await nativeKey(webview, 'Enter', ['shift'])
-      const waited = await guest(webview, { op: 'waitCell', index, beforePrompt: before.prompt, timeoutMs }, timeoutMs + 10_000)
+      // Let JupyterLab commit the run request before polling. Otherwise a very
+      // fast cell can be mistaken for "not started" on the first poll.
+      await sleep(SETTLE_MS)
+      const waited = await guest(webview, { op: 'waitCell', index, beforePrompt: before.prompt, beforeExecutionCount: before.executionCount, timeoutMs }, timeoutMs + 10_000)
       let read
       try {
         read = await guest(webview, { op: 'read', index, includeImages: includeImages === true, maxChars: maxChars ?? 20_000 }, READ_TIMEOUT_MS)
@@ -1337,6 +1913,15 @@ window.__ModuleLoader__.load({
             }
           }
           const info = await guest(target.webview, { op: 'info' }, 10_000)
+          let notebook = info.notebook
+          if (notebook !== undefined && notebook.dirty !== true) {
+            // A clean notebook's file is the authoritative cell count; the
+            // windowed list only reports its rendered slice.
+            const saved = await guest(target.webview, { op: 'savedCount' }, 15_000).catch(() => undefined)
+            if (saved !== undefined && saved.ok === true && typeof saved.count === 'number') {
+              notebook = { ...notebook, cellCount: saved.count }
+            }
+          }
           return {
             ok: true,
             value: withViewNote(ctx, sessionId, {
@@ -1344,7 +1929,7 @@ window.__ModuleLoader__.load({
               sessionId,
               tabId: target.tabId,
               attached: info.notebook !== undefined,
-              notebook: info.notebook,
+              notebook,
               kernel: info.kernel,
               tabs,
               ...(info.isJupyterLab === true ? {} : { note: 'The chosen tab does not look like a JupyterLab page; open a JupyterLab notebook there.' }),
@@ -1412,6 +1997,7 @@ window.__ModuleLoader__.load({
             includeOutputs: command.includeOutputs === true,
             includeImages: command.includeImages === true,
             maxChars: command.maxChars ?? 4000,
+            ...(typeof command.sourceMode === 'string' ? { sourceMode: command.sourceMode } : {}),
           }, READ_TIMEOUT_MS)
           return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, ...value }) }
         }
@@ -1422,20 +2008,61 @@ window.__ModuleLoader__.load({
             index: command.index,
             includeImages: command.includeImages === true,
             maxChars: command.maxChars ?? 20_000,
+            ...(typeof command.sourceMode === 'string' ? { sourceMode: command.sourceMode } : {}),
           }, READ_TIMEOUT_MS)
           return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, ...value }) }
         }
 
         if (action === 'diagnose') {
           const value = await guest(webview, { op: 'diagnose' }, 10_000)
-          return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, diagnose: value }) }
+          return {
+            ok: true,
+            value: withViewNote(ctx, sessionId, {
+              action,
+              sessionId,
+              tabId: target.tabId,
+              diagnose: { ...value, recentOperations: operationJournal.slice(-10) },
+            }),
+          }
         }
 
         if (action === 'edit') {
           await guardKernelBusy(webview, 'edit', command.index, command.run === true)
           await waitForQuiet(webview)
+          await ensureVisible(ctx, target.tabId, webview)
+          await focusNotebookPanel(webview)
+          const beforeSnap = await takeSnapshot(webview)
+          if (beforeSnap.scan?.complete !== true) {
+            throw new Error('[snapshot-incomplete] could not read the whole notebook before editing, so the edit was not started. Retry when JupyterLab finishes rendering.')
+          }
+          if (command.index < 0 || command.index >= beforeSnap.cells.length) {
+            throw new Error(`[no-cell] cell ${command.index} is outside 0..${beforeSnap.cells.length - 1}`)
+          }
+          await sleep(SETTLE_MS)
           const edited = await guest(webview, { op: 'edit', index: command.index, source: command.source }, READ_TIMEOUT_MS)
+          await sleep(SETTLE_MS)
           const cell = await guest(webview, { op: 'read', index: command.index, includeImages: command.includeImages === true, maxChars: command.maxChars ?? 20_000 }, READ_TIMEOUT_MS)
+          const editedSnap = await takeSnapshot(webview)
+          if (editedSnap.scan?.complete !== true) {
+            recordOperation({ action, status: 'ambiguous', target: { index: command.index }, expected: { sourceReplaced: true }, actual: { snapshotComplete: false } })
+            throw new Error(`[snapshot-incomplete] cell ${command.index} was written, but the notebook could not be scanned completely afterwards; inspect the cell before relying on this result.`)
+          }
+          const expectedCells = beforeSnap.cells.map((entry) => ({ ...entry }))
+          expectedCells[command.index] = {
+            ...expectedCells[command.index],
+            cellType: cell.cell?.cellType ?? expectedCells[command.index].cellType,
+            fingerprint: edited.after,
+          }
+          if (!sameCellTokens(editedSnap.cells, expectedCells)) {
+            recordOperation({
+              action,
+              status: 'wrong_cell',
+              target: { index: command.index, before: edited.before, after: edited.after },
+              expected: { sourceReplaced: true },
+              actual: { editedCells: editedSnap.cells.map((entry) => entry.fingerprint) },
+            })
+            throw new Error(`[edit-wrong-cell] after editing cell ${command.index}, the document differs from the expected before/after snapshot outside that cell. Inspect the notebook before continuing.`)
+          }
           let outputs
           let runInfo
           if (command.run === true) {
@@ -1446,8 +2073,23 @@ window.__ModuleLoader__.load({
           let saved
           if (command.save === true) {
             await ensureVisible(ctx, target.tabId, webview)
-            saved = await saveNotebook(webview)
+            saved = await saveAndVerify(webview)
+            if (!saved.saved) throw new Error('[save-failed] the cell was edited, but the notebook still reports unsaved changes after two save attempts.')
           }
+          recordOperation({
+            action,
+            status: 'done',
+            target: { index: command.index, before: edited.before, after: edited.after },
+            expected: { sourceReplaced: true },
+            actual: { applied: edited.applied === true, sequenceVerified: true },
+            phases: {
+              edited: edited.applied === true,
+              saved: saved === undefined ? false : saved.saved === true,
+              executed: runInfo !== undefined,
+            },
+            classification: 'verified',
+            snapshotComplete: { before: beforeSnap.scan?.complete === true, after: editedSnap.scan?.complete === true },
+          })
           return {
             ok: true,
             value: withViewNote(ctx, sessionId, {
@@ -1456,6 +2098,8 @@ window.__ModuleLoader__.load({
               tabId: target.tabId,
               cell: cell.cell,
               applied: edited.applied === true,
+              classification: 'verified',
+              snapshotComplete: true,
               ...(runInfo === undefined ? {} : { results: [runInfo], outputs }),
               ...(saved === undefined ? {} : { saved: saved.saved, dirty: saved.dirty }),
               message: `Replaced the source of cell ${command.index}${command.run === true ? ' and ran it' : ''}.`,
@@ -1466,39 +2110,147 @@ window.__ModuleLoader__.load({
         if (action === 'insert' || action === 'append') {
           await guardKernelBusy(webview, action, command.index, true)
           await waitForQuiet(webview)
-          const info = await guest(webview, { op: 'info' }, 10_000)
-          const count = info.notebook?.cellCount ?? 0
+          await ensureVisible(ctx, target.tabId, webview)
+          await focusNotebookPanel(webview)
+          const beforeSnap = await takeSnapshot(webview)
+          if (beforeSnap.scan?.complete !== true) {
+            throw new Error('[snapshot-incomplete] could not read the whole notebook before inserting, so the insert was not started. Retry when JupyterLab finishes rendering.')
+          }
+          let count = beforeSnap.cells.length
           if (count < 1) throw new Error('[empty-notebook] the notebook has no cell to anchor an insertion')
           const appendMode = action === 'append' || command.append === true
           const position = appendMode ? count : Math.max(0, Math.min(Number(command.index), count))
           const above = appendMode !== true && position === 0
           const anchor = appendMode ? Math.max(0, count - 1) : above ? 0 : Math.min(count - 1, position - 1)
-          await ensureVisible(ctx, target.tabId, webview)
-          const targetCell = await guest(webview, { op: 'ensureCell', index: anchor }, READ_TIMEOUT_MS)
-          await selectCell(webview, targetCell.prompt)
-          await nativeKey(webview, above ? 'a' : 'b', [], true)
-          await sleep(200)
+          await selectCellAt(webview, anchor)
+          await sleep(SETTLE_MS)
           const createdIndex = position
-          const created = await guest(webview, { op: 'cellState', index: createdIndex }, 10_000)
-          if (created.cellType === undefined) {
-            // Older adapters omit cellType here; continue with the expected index.
+          const countBefore = count
+          if (above) await nativeKey(webview, 'a', [], true)
+          else await clickToolbarCommand(webview, 'notebook:insert-cell-below')
+          await sleep(900)
+          let observedCount = count
+          let inserted = false
+          const keyDeadline = Date.now() + 12000
+          while (Date.now() < keyDeadline) {
+            const now = await guest(webview, { op: 'tail', timeoutMs: 3000 }, 8_000)
+            observedCount = now.count ?? observedCount
+            if (observedCount > countBefore) {
+              inserted = true
+              break
+            }
+            await sleep(250)
           }
+          if (!inserted) {
+            recordOperation({
+              action,
+              status: 'unconfirmed',
+              expected: { cellCountDelta: 1 },
+              actual: { cellCountBefore: countBefore, cellCountAfter: observedCount },
+            })
+            throw new Error(`[insert-unconfirmed] the notebook still reports ${observedCount} cells (before: ${countBefore}) after the insert button was clicked. The cell may not have been added. Call status before retrying; do not blindly insert again or a duplicate cell may be created.`)
+          }
+          count = observedCount
+          // Wait for the new cell to render, then give it the ordinary settle
+          // pause before writing into it.
+          await sleep(SETTLE_MS)
+          let createdTarget
+          try {
+            createdTarget = await guest(webview, { op: 'ensureCell', index: createdIndex, acceptVisible: true }, READ_TIMEOUT_MS)
+          } catch {
+            recordOperation({
+              action,
+              status: 'created_not_rendered',
+              target: { indexAfter: createdIndex },
+              actual: { cellCount: count },
+            })
+            throw new Error(`[created-not-rendered] the cell was created (the notebook now has ${count} cells) but index ${createdIndex} never rendered. Scroll near that cell in JupyterLab, wait for it to appear, then retry edit/index ${createdIndex}; the new cell is already in the document.`)
+          }
+          if (createdTarget.fingerprint !== 'code:0:0:') {
+            recordOperation({
+              action,
+              status: 'unexpected_target',
+              target: { index: createdIndex, fingerprint: createdTarget.fingerprint },
+            })
+            throw new Error(`[insert-unexpected-cell] the cell at index ${createdIndex} is not the newly created empty cell (fingerprint ${createdTarget.fingerprint}). Stop and inspect the notebook before editing.`)
+          }
+          const createdSnap = await takeSnapshot(webview)
+          if (createdSnap.scan?.complete !== true) {
+            recordOperation({ action, status: 'ambiguous', target: { indexAfter: createdIndex }, actual: { cellCount: count, snapshotComplete: false } })
+            throw new Error(`[snapshot-incomplete] the cell was created at index ${createdIndex}, but the notebook could not be scanned completely afterwards; inspect it before editing or retrying.`)
+          }
+          const expectedAfterInsert = beforeSnap.cells.map((entry) => ({ ...entry }))
+          expectedAfterInsert.splice(createdIndex, 0, { index: createdIndex, cellType: 'code', fingerprint: 'code:0:0:', executionCount: null })
+          const normalizedAfterInsert = expectedAfterInsert.map((entry, index) => ({ ...entry, index }))
+          if (!sameCellTokens(createdSnap.cells, normalizedAfterInsert)) {
+            recordOperation({
+              action,
+              status: 'wrong_cell',
+              target: { index: createdIndex },
+              expected: { insertedAt: createdIndex },
+              actual: { cells: createdSnap.cells.map((entry) => `${entry.index}:${entry.fingerprint}`) },
+            })
+            throw new Error(`[insert-wrong-cell] the notebook changed after inserting at index ${createdIndex}, but the cell order does not match a single insert at that index. Inspect the notebook before continuing.`)
+          }
+          await sleep(SETTLE_MS)
           const wantedType = command.cellType ?? 'code'
           if (wantedType !== 'code') {
-            await guest(webview, { op: 'ensureCell', index: createdIndex }, 10_000)
+            await guest(webview, { op: 'ensureCell', index: createdIndex, acceptVisible: true }, 10_000)
             await nativeKey(webview, 'Escape')
             await nativeKey(webview, wantedType === 'markdown' ? 'm' : 'r', [], true)
-            await sleep(120)
+            await sleep(SETTLE_MS)
+            const typed = await guest(webview, { op: 'cellState', index: createdIndex }, 10_000)
+            if (typed.cellType !== wantedType) throw new Error(`[cell-type-failed] cell ${createdIndex} is ${typed.cellType ?? 'unknown'}, not ${wantedType}. Retry after the notebook finishes rendering.`)
           }
           const source = typeof command.source === 'string' ? command.source : ''
           const edited = await guest(webview, { op: 'edit', index: createdIndex, source }, READ_TIMEOUT_MS)
+          await sleep(SETTLE_MS)
           const cell = await guest(webview, { op: 'read', index: createdIndex, maxChars: command.maxChars ?? 20_000 }, READ_TIMEOUT_MS)
+          const editedSnap = await takeSnapshot(webview)
+          if (editedSnap.scan?.complete === true) {
+            const expectedAfterEdit = createdSnap.cells.map((entry) => ({ ...entry }))
+            expectedAfterEdit[createdIndex] = {
+              ...expectedAfterEdit[createdIndex],
+              cellType: cell.cell?.cellType ?? expectedAfterEdit[createdIndex].cellType,
+              fingerprint: edited.after,
+            }
+            if (!sameCellTokens(editedSnap.cells, expectedAfterEdit)) {
+              recordOperation({
+                action,
+                status: 'wrong_cell',
+                target: { index: createdIndex, after: edited.after },
+                expected: { sourceReplaced: true },
+                actual: { cells: editedSnap.cells.map((entry) => `${entry.index}:${entry.fingerprint}`) },
+              })
+              throw new Error(`[edit-wrong-cell] after writing cell ${createdIndex}, the document differs from the expected snapshot outside that cell. Inspect the notebook before continuing.`)
+            }
+          } else {
+            recordOperation({ action, status: 'ambiguous', target: { index: createdIndex }, actual: { snapshotComplete: false, scan: editedSnap.scan } })
+            throw new Error(`[snapshot-incomplete] cell ${createdIndex} was written, but the notebook could not be scanned completely afterwards; inspect it before running or relying on the result.`)
+          }
           let runInfo
           if (command.run === true) {
             runInfo = await runCell(webview, createdIndex, command.timeoutMs ?? 180_000, command.includeImages === true, command.maxChars)
           }
           let saved
-          if (command.save === true) saved = await saveNotebook(webview)
+          if (command.save === true) saved = await saveAndVerify(webview)
+          if (saved !== undefined && !saved.saved) throw new Error('[save-failed] the cell was inserted, but the notebook still reports unsaved changes after two save attempts.')
+          recordOperation({
+            action,
+            status: 'done',
+            target: { index: createdIndex, fingerprint: createdTarget.fingerprint },
+            expected: { cellCountDelta: 1 },
+            actual: { cellCountBefore: countBefore, cellCountAfter: count },
+            phases: {
+              created: true,
+              rendered: true,
+              edited: edited.applied === true,
+              saved: saved === undefined ? false : saved.saved === true,
+              executed: runInfo !== undefined,
+            },
+            classification: 'verified',
+            snapshotComplete: { before: beforeSnap.scan?.complete === true, created: createdSnap.scan?.complete === true, after: editedSnap.scan?.complete === true },
+          })
           return {
             ok: true,
             value: withViewNote(ctx, sessionId, {
@@ -1507,8 +2259,11 @@ window.__ModuleLoader__.load({
               tabId: target.tabId,
               cell: cell.cell,
               applied: edited.applied === true,
+              classification: 'verified',
+              snapshotComplete: true,
               ...(runInfo === undefined ? {} : { results: [runInfo], outputs: runInfo.outputs }),
               ...(saved === undefined ? {} : { saved: saved.saved, dirty: saved.dirty }),
+              ...(observedCount !== countBefore + 1 ? { countNote: `the notebook gained ${observedCount - countBefore} cells, expected 1 (a run of the last cell can auto-create an empty cell)` } : {}),
               message: appendMode
                 ? `Appended a ${wantedType} cell at the end (index ${createdIndex})${command.run === true ? ' and ran it' : ''}.`
                 : `Inserted a ${wantedType} cell at index ${createdIndex}${command.run === true ? ' and ran it' : ''}.`,
@@ -1521,31 +2276,163 @@ window.__ModuleLoader__.load({
           await waitForQuiet(webview)
           const indices = Array.isArray(command.indices) ? [...command.indices] : [command.index]
           const sorted = [...new Set(indices)].sort((left, right) => right - left)
-          const infoBefore = await guest(webview, { op: 'info' }, 10_000)
           await ensureVisible(ctx, target.tabId, webview)
-          for (const index of sorted) {
-            const targetCell = await guest(webview, { op: 'ensureCell', index }, READ_TIMEOUT_MS)
-            await selectCell(webview, targetCell.prompt)
-            await nativeKey(webview, 'd', [], true)
-            await sleep(160)
-            await nativeKey(webview, 'd', [], true)
-            await sleep(260)
+          await focusNotebookPanel(webview)
+          const beforeSnap = await takeSnapshot(webview)
+          if (beforeSnap.scan?.complete !== true) {
+            throw new Error('[snapshot-incomplete] could not read the whole notebook before deleting, so nothing was deleted. Retry when JupyterLab finishes rendering.')
           }
-          const infoAfter = await guest(webview, { op: 'info' }, 10_000)
-          const removed = Math.max(0, (infoBefore.notebook?.cellCount ?? 0) - (infoAfter.notebook?.cellCount ?? 0))
+          const initialCount = beforeSnap.cells.length
+          let expectedCount = initialCount
+          const misses = []
+          const deletedIndices = []
+          for (const index of sorted) {
+            if (index >= expectedCount) {
+              misses.push({ index, reason: 'index is past the end of the notebook' })
+              continue
+            }
+            let selected
+            try {
+              selected = await selectCellAt(webview, index)
+            } catch (error) {
+              misses.push({ index, reason: messageOf(error) })
+              continue
+            }
+            const beforeFingerprint = selected.target?.fingerprint ?? null
+            let previousFingerprint = null
+            let nextFingerprint = null
+            if (index > 0) {
+              try {
+                const previous = await guest(webview, { op: 'ensureCell', index: index - 1, acceptVisible: true }, READ_TIMEOUT_MS)
+                previousFingerprint = previous.fingerprint ?? null
+              } catch {
+                /* the neighbor check is best effort */
+              }
+            }
+            if (index + 1 < expectedCount) {
+              try {
+                const next = await guest(webview, { op: 'ensureCell', index: index + 1, acceptVisible: true }, READ_TIMEOUT_MS)
+                nextFingerprint = next.fingerprint ?? null
+              } catch {
+                /* the neighbor check is best effort */
+              }
+            }
+            await sleep(SETTLE_MS)
+            const check = await guest(webview, { op: 'info' }, 10_000)
+            if (check.activeCellIndex !== index || check.mode !== 'Command') {
+              misses.push({ index, reason: `active cell changed before cutting (active cell ${check.activeCellIndex ?? 'unknown'}, mode ${check.mode ?? 'unknown'})` })
+              continue
+            }
+            await clickToolbarCommand(webview, 'notebook:cut-cell')
+            await sleep(600)
+            let nowCount = expectedCount
+            let confirmed = false
+            const deadline = Date.now() + 8000
+            while (Date.now() < deadline) {
+              const now = await guest(webview, { op: 'tail', timeoutMs: 3000 }, 8_000).catch(() => undefined)
+              if (now !== undefined) {
+                nowCount = now.count ?? nowCount
+                if (nowCount < expectedCount) {
+                  confirmed = true
+                  break
+                }
+              }
+              await sleep(200)
+            }
+            if (!confirmed) {
+              recordOperation({
+                action,
+                status: 'ambiguous',
+                target: { index, fingerprint: beforeFingerprint, previousFingerprint, nextFingerprint },
+                expected: { cellCountDelta: -1 },
+                actual: { cellCountBefore: expectedCount, cellCountAfter: nowCount },
+              })
+              throw new Error(`[delete-ambiguous] cell ${index} (fingerprint ${beforeFingerprint ?? 'unknown'}) may or may not have been removed: the notebook still reports ${nowCount} cells (expected ${Math.max(0, expectedCount - 1)} after one deletion). Check status before retrying; do not blindly cut again.`)
+            }
+            // The cut acts on the verified active cell; check the neighbours to
+            // confirm the surrounding document did not change unexpectedly.
+            let afterPrevious = null
+            let afterNext = null
+            if (index > 0) {
+              try {
+                afterPrevious = (await guest(webview, { op: 'ensureCell', index: index - 1, acceptVisible: true }, READ_TIMEOUT_MS)).fingerprint ?? null
+              } catch {
+                afterPrevious = null
+              }
+            }
+            if (index < nowCount) {
+              try {
+                afterNext = (await guest(webview, { op: 'ensureCell', index, acceptVisible: true }, READ_TIMEOUT_MS)).fingerprint ?? null
+              } catch {
+                afterNext = null
+              }
+            }
+            const previousOk = previousFingerprint === null || afterPrevious === previousFingerprint
+            const nextOk = nextFingerprint === null ? index >= nowCount : afterNext === nextFingerprint
+            if (!previousOk || !nextOk) {
+              recordOperation({
+                action,
+                status: 'wrong_cell',
+                target: { index, fingerprint: beforeFingerprint, previousFingerprint, nextFingerprint },
+                expected: { cellCountDelta: -1 },
+                actual: { cellCountBefore: expectedCount, cellCountAfter: nowCount, afterPrevious, afterNext },
+              })
+              throw new Error(`[delete-wrong-cell] cell ${index} was cut, but the neighbours do not match the expected document: previous ${previousFingerprint ?? 'none'} -> ${afterPrevious ?? 'none'}, next ${nextFingerprint ?? 'none'} -> ${afterNext ?? 'none'}. Inspect the notebook before continuing.`)
+            }
+            const duplicateNeighbour = beforeFingerprint !== null
+              && (beforeFingerprint === previousFingerprint || beforeFingerprint === nextFingerprint)
+            expectedCount = nowCount
+            deletedIndices.push({ index, fingerprint: beforeFingerprint, adjacentDuplicate: duplicateNeighbour })
+          }
+          const afterSnap = await takeSnapshot(webview)
+          if (afterSnap.scan?.complete !== true) {
+            recordOperation({ action, status: 'ambiguous', expected: { deleted: deletedIndices.map((entry) => entry.index) }, actual: { snapshotComplete: false } })
+            throw new Error(`[snapshot-incomplete] cells ${deletedIndices.map((entry) => entry.index).join(', ') || '(none)'} were cut, but the notebook could not be scanned completely afterwards; inspect it before continuing.`)
+          }
+          const expectedCells = beforeSnap.cells.filter((entry) => !deletedIndices.some((removed) => removed.index === entry.index))
+          if (!sameCellTokens(afterSnap.cells, expectedCells)) {
+            recordOperation({
+              action,
+              status: 'wrong_cell',
+              expected: { deleted: deletedIndices.map((entry) => entry.index) },
+              actual: { cells: afterSnap.cells.map((entry) => `${entry.index}:${entry.fingerprint}`) },
+            })
+            throw new Error(`[delete-wrong-cell] after cutting cells ${deletedIndices.map((entry) => entry.index).join(', ') || '(none)'}, the remaining cell order does not match the notebook minus those cells. Inspect the notebook before continuing.`)
+          }
+          const finalCount = afterSnap.cells.length
+          const removedCount = Math.max(0, initialCount - finalCount)
+          if (misses.length > 0 && removedCount === 0) {
+            const detail = misses.map((entry) => `cell ${entry.index}: ${entry.reason}`).join('; ')
+            throw new Error(`[delete-failed] no cell was removed (${detail}). Call status, then retry on the current index.`)
+          }
           let saved
-          if (command.save === true) saved = await saveNotebook(webview)
+          if (command.save === true) saved = await saveAndVerify(webview)
+          if (saved !== undefined && !saved.saved) throw new Error('[save-failed] cells were deleted, but the notebook still reports unsaved changes after two save attempts.')
+          recordOperation({
+            action,
+            status: misses.length === 0 ? 'done' : 'partial',
+            target: { deleted: deletedIndices, misses },
+            expected: { cellCountDelta: -deletedIndices.length },
+            actual: { cellCountBefore: initialCount, cellCountAfter: finalCount, removed: removedCount },
+            phases: { verified: true, saved: saved === undefined ? false : saved.saved === true },
+            classification: 'verified',
+            snapshotComplete: { before: beforeSnap.scan?.complete === true, after: afterSnap.scan?.complete === true },
+          })
           return {
             ok: true,
             value: withViewNote(ctx, sessionId, {
               action,
               sessionId,
               tabId: target.tabId,
-              cellCount: infoAfter.notebook?.cellCount,
-              removed,
-              deleted: sorted,
+              cellCount: finalCount,
+              removed: removedCount,
+              deleted: deletedIndices.map((entry) => entry.index),
+              deletedCells: deletedIndices,
+              classification: 'verified',
+              snapshotComplete: true,
               ...(saved === undefined ? {} : { saved: saved.saved, dirty: saved.dirty }),
-              message: `Deleted ${removed} cell(s); ${infoAfter.notebook?.cellCount ?? 'unknown'} remain.`,
+              ...(misses.length > 0 ? { notDeleted: misses } : {}),
+              message: `Deleted ${removedCount} cell(s); ${finalCount} remain.${misses.length > 0 ? ` ${misses.length} could not be removed: ${misses.map((entry) => entry.index).join(', ')}.` : ''}`,
             }),
           }
         }
@@ -1554,7 +2441,13 @@ window.__ModuleLoader__.load({
           await guardKernelBusy(webview, 'run', command.index, true)
           await waitForQuiet(webview)
           const info = await guest(webview, { op: 'info' }, 10_000)
-          const count = info.notebook?.cellCount ?? 0
+          await ensureVisible(ctx, target.tabId, webview)
+          await focusNotebookPanel(webview)
+          const beforeSnap = await takeSnapshot(webview)
+          if (beforeSnap.scan?.complete !== true) {
+            throw new Error('[snapshot-incomplete] could not read the whole notebook before running cells, so nothing was executed. Retry when JupyterLab finishes rendering.')
+          }
+          const count = beforeSnap.cells.length
           let indices
           if (command.all === true) indices = Array.from({ length: count }, (_, index) => index)
           else if (Array.isArray(command.indices)) indices = command.indices
@@ -1562,7 +2455,7 @@ window.__ModuleLoader__.load({
           for (const index of indices) {
             if (index < 0 || index >= count) throw new Error(`[no-cell] cell ${index} is outside 0..${count - 1}`)
           }
-          await ensureVisible(ctx, target.tabId, webview)
+          await sleep(SETTLE_MS)
           const results = []
           const deadline = Date.now() + 260_000
           for (const index of indices) {
@@ -1580,8 +2473,37 @@ window.__ModuleLoader__.load({
               break
             }
           }
+          const afterSnap = await takeSnapshot(webview).catch(() => undefined)
+          let classification = 'verified'
+          let snapshotNote
+          if (afterSnap === undefined || afterSnap.scan?.complete !== true) {
+            classification = 'ambiguous'
+            snapshotNote = 'The notebook could not be scanned completely after the run; inspect the cells before relying on this classification.'
+          } else {
+            const prefixOk = sameCellTokens(afterSnap.cells.slice(0, beforeSnap.cells.length), beforeSnap.cells)
+            const extras = afterSnap.cells.slice(beforeSnap.cells.length)
+            const extrasEmpty = extras.every((entry) => entry.fingerprint === 'code:0:0:')
+            if (!prefixOk || !extrasEmpty) {
+              classification = 'ambiguous'
+              snapshotNote = 'The notebook cell structure differs from the pre-run snapshot; inspect it before continuing.'
+            }
+          }
           let saved
-          if (command.save === true) saved = await saveNotebook(webview)
+          if (command.save === true) saved = await saveAndVerify(webview)
+          if (saved !== undefined && !saved.saved) throw new Error('[save-failed] cells ran, but the notebook still reports unsaved changes after two save attempts.')
+          recordOperation({
+            action,
+            status: 'done',
+            target: { indices },
+            expected: { executed: true },
+            actual: { results: results.map((item) => ({ index: item.index, status: item.status, executionCount: item.executionCount })) },
+            phases: {
+              executed: results.every((item) => item.status === 'done'),
+              saved: saved === undefined ? false : saved.saved === true,
+            },
+            classification,
+            snapshotComplete: { before: beforeSnap.scan?.complete === true, after: afterSnap?.scan?.complete === true },
+          })
           return {
             ok: true,
             value: withViewNote(ctx, sessionId, {
@@ -1590,6 +2512,8 @@ window.__ModuleLoader__.load({
               tabId: target.tabId,
               notebook: info.notebook,
               results,
+              classification,
+              ...(snapshotNote === undefined ? {} : { note: snapshotNote }),
               ...(saved === undefined ? {} : { saved: saved.saved, dirty: saved.dirty }),
             }),
           }
@@ -1638,9 +2562,29 @@ window.__ModuleLoader__.load({
           }
           await waitForQuiet(webview)
           await ensureVisible(ctx, target.tabId, webview)
+          await focusNotebookPanel(webview)
           const button = await guest(webview, { op: 'toolbarRect', command: commandName === 'restart' ? 'notebook:restart-kernel' : 'notebook:interrupt-kernel' }, 10_000)
           await nativeClick(webview, button)
           await sleep(400)
+          let interruptNote = ''
+          if (commandName === 'interrupt') {
+            // The toolbar button sometimes shows its pressed state without the
+            // request reaching the kernel; the notebook's own shortcut does.
+            const busyDeadline = Date.now() + 4000
+            let stillBusy = false
+            while (Date.now() < busyDeadline) {
+              const info = await guest(webview, { op: 'info' }, 10_000)
+              stillBusy = (info.kernel?.status ?? '') === 'Busy'
+              if (!stillBusy) break
+              await sleep(250)
+            }
+            if (stillBusy) {
+              await focusNotebookCommand(webview)
+              await nativeKey(webview, 'i', [], true)
+              await nativeKey(webview, 'i', [], true)
+              interruptNote = ' The toolbar interrupt did not take effect, so the notebook i,i shortcut was sent instead.'
+            }
+          }
           if (commandName === 'restart') {
             const dialog = await guest(webview, { op: 'dialogs' }, 10_000).catch(() => ({ dialogs: 0, buttons: [] }))
             const chosen = dialog.buttons.find((entry) => /restart|重启|重新启动/i.test(entry.text)) ?? (dialog.buttons.length === 1 ? dialog.buttons[0] : undefined)
@@ -1650,30 +2594,53 @@ window.__ModuleLoader__.load({
             }
             const deadline = Date.now() + 25_000
             let last = {}
+            let restarted = false
             while (Date.now() < deadline) {
               const info = await guest(webview, { op: 'info' }, 10_000)
               last = info.kernel ?? {}
-              if (last.status === 'Idle') break
+              if (last.status === 'Idle') {
+                restarted = true
+                break
+              }
               await sleep(300)
             }
-            return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, kernel: last, message: `Kernel restart requested; status ${last.status ?? 'unknown'}.` }) }
+            if (!restarted) {
+              throw new Error(`[restart-timeout] the kernel did not report Idle within 25 seconds (status ${last.status ?? 'unknown'}). Check the notebook before running more cells.`)
+            }
+            return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, kernel: last, message: `Kernel restarted; status ${last.status ?? 'unknown'}.` }) }
           }
           const deadline = Date.now() + 8000
           let last = {}
+          let interrupted = false
           while (Date.now() < deadline) {
             const info = await guest(webview, { op: 'info' }, 10_000)
             last = info.kernel ?? {}
-            if (last.status !== 'Busy') break
+            if (last.status === 'Idle') {
+              interrupted = true
+              break
+            }
             await sleep(200)
           }
-          return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, kernel: last, message: `Interrupt requested; status ${last.status ?? 'unknown'}.` }) }
+          if (!interrupted) {
+            throw new Error(`[interrupt-timeout] the kernel is still ${last.status ?? 'unknown'} after the interrupt request.${interruptNote} Call kernel status or wait before retrying.`)
+          }
+          return { ok: true, value: withViewNote(ctx, sessionId, { action, sessionId, tabId: target.tabId, kernel: last, message: `Kernel interrupted; status ${last.status ?? 'unknown'}.${interruptNote}` }) }
         }
 
         if (action === 'save') {
           await waitForQuiet(webview)
           await ensureVisible(ctx, target.tabId, webview)
-          const saved = await saveNotebook(webview)
+          await focusNotebookPanel(webview)
+          const saved = await saveAndVerify(webview)
           const info = await guest(webview, { op: 'info' }, 10_000)
+          if (!saved.saved) throw new Error('[save-failed] the notebook still reports unsaved changes after two save attempts. Check JupyterLab for a save dialog or permission error.')
+          recordOperation({
+            action,
+            status: 'done',
+            actual: { saved: saved.saved, dirty: saved.dirty },
+            phases: { saved: saved.saved === true },
+            classification: 'verified',
+          })
           return {
             ok: true,
             value: withViewNote(ctx, sessionId, {
@@ -1691,8 +2658,7 @@ window.__ModuleLoader__.load({
         if (action === 'focus') {
           await waitForQuiet(webview)
           await ensureVisible(ctx, target.tabId, webview)
-          const targetCell = await guest(webview, { op: 'ensureCell', index: command.index }, READ_TIMEOUT_MS)
-          await selectCell(webview, targetCell.prompt)
+          await selectCellAt(webview, command.index)
           const cell = await guest(webview, { op: 'read', index: command.index }, 10_000)
           return {
             ok: true,
@@ -1877,7 +2843,8 @@ window.__ModuleLoader__.load({
           try {
             await ensureVisible(ctx, target.tabId, target.webview)
             const saved = await saveNotebook(target.webview)
-            setMessage(saved.saved ? t('panel.saved') : (saved.dirty ? t('panel.dirty') : t('panel.clean')))
+            if (!saved.saved) throw new Error(t('panel.dirty'))
+            setMessage(t('panel.saved'))
             await refreshInfo()
           } catch (failure) {
             setError(messageOf(failure))
@@ -2180,11 +3147,33 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * Describe what this page can reach, so an unreachable bridge explains
+       * itself in the tool result instead of needing DevTools.
+       * @returns the diagnostic text.
+       */
+      const describePage = () => {
+        const services = []
+        for (const name of ['sidebarRight', 'sidebarRightTabs', 'slots', 'locale']) {
+          try {
+            services.push(`${name}=${typeof ctx[name] === 'undefined' ? 'missing' : 'ok'}`)
+          } catch (error) {
+            services.push(`${name}=threw(${messageOf(error)})`)
+          }
+        }
+        const probe = { origin: typeof location === 'undefined' ? '' : location.origin, href: typeof location === 'undefined' ? '' : location.href }
+        void fetchWithTimeout(hostUrl(`${PLUGIN_ROOT}/poll?clientId=diag-probe&session=`), { method: 'GET' }, 8_000)
+          .then((response) => { probe.poll = `HTTP ${response.status}`; report({ diagnostic: JSON.stringify(probe) }) })
+          .catch((error) => { probe.poll = `error ${messageOf(error)}`; report({ diagnostic: JSON.stringify(probe) }) })
+        return `${services.join(', ')}; base=${hostUrl(`${PLUGIN_ROOT}/poll`)}`
+      }
+
       report({
         status: 'started',
         mounted: mountedSession(ctx) ?? '',
         carrier: typeof globalThis.dshDesktop !== 'undefined' ? 'electron-webview' : 'web',
         href: typeof location === 'undefined' ? '' : location.href,
+        diagnostic: describePage(),
       })
       loop().catch((error) => {
         if (!stopped) report({ status: 'loop-failed', error: messageOf(error) })

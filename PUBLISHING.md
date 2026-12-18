@@ -61,5 +61,5 @@ dsh plugin --profile <profile> add dsh-jupyter-lab-agent
 
 - The first-publish OIDC limitation is tracked in [npm/documentation#1926](https://github.com/npm/documentation/issues/1926).
 - Never commit an npm token. The workflow only reads `secrets.NPM_TOKEN` and never prints it.
-- `engines.dsh` is `>=0.2.2-rc.1 <0.3.0`. npm ignores that key, but a newer DSH may refuse to load the plugin until the range is updated after testing.
+- `engines.dsh` is `>=0.2.2-rc.1 <0.4.0`. npm ignores that key, but a newer DSH may refuse to load the plugin until the range is updated after testing (0.3.0-rc.1 is allowed as of 0.4.2).
 - If you prefer a scoped name such as `@qwelongh/dsh-jupyter-lab-agent`, update `name`, run `npm publish --access public`, and change the install command in the README.
